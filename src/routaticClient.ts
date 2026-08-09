@@ -1,7 +1,11 @@
 import * as http from 'http';
+import { exec } from 'child_process';
+import * as path from 'path';
+import * as os from 'os';
 import { OpenCodeUsageData, ModelMapping, CostBucket, HistoryEntry } from './types';
 
 const DEFAULT_BASE_URL = 'http://127.0.0.1:3445';
+const DB_PATH = path.join(os.homedir(), '.local/share/routatic-proxy/data.db');
 
 const MODEL_PRICING: Record<string, { input: number; output: number; cachedRead: number }> = {
 	'glm-5.2': { input: 1.40, output: 4.40, cachedRead: 0.26 },
@@ -62,7 +66,38 @@ function httpGet(url: string): Promise<string> {
 	});
 }
 
-export async function fetchOpenCodeUsage(baseUrl: string = DEFAULT_BASE_URL): Promise<OpenCodeUsageData> {
+function readFromDB(): Promise<HistoryEntry[]> {
+	return new Promise((resolve, reject) => {
+		const query = `SELECT id, model, provider, scenario, start_time, duration_ms, input_tokens, output_tokens, streaming, success FROM requests`;
+		exec(`sqlite3 -csv "${DB_PATH}" "${query}"`, { timeout: 5000 }, (err, stdout, stderr) => {
+			if (err) {
+				reject(new Error(`sqlite3 failed: ${stderr || err.message}`));
+				return;
+			}
+			const lines = stdout.trim().split('\n').filter(l => l.length > 0);
+			const entries: HistoryEntry[] = [];
+			for (const line of lines) {
+				const cols = line.split(',');
+				if (cols.length < 10) { continue; }
+				entries.push({
+					id: parseInt(cols[0], 10) || 0,
+					model: cols[1] || 'unknown',
+					provider: cols[2] || 'unknown',
+					scenario: cols[3] || '',
+					startTime: cols[4] || '',
+					durationMs: parseInt(cols[5], 10) || 0,
+					inputTokens: parseInt(cols[6], 10) || 0,
+					outputTokens: parseInt(cols[7], 10) || 0,
+					streaming: cols[8] === '1',
+					success: cols[9] === '1',
+				});
+			}
+			resolve(entries);
+		});
+	});
+}
+
+async function fetchFromHTTP(baseUrl: string): Promise<{ metrics: any; history: HistoryEntry[]; perf: any[] }> {
 	const [metricsRaw, historyRaw, perfRaw] = await Promise.all([
 		httpGet(`${baseUrl}/api/metrics`).catch(() => null),
 		httpGet(`${baseUrl}/api/history`).catch(() => null),
@@ -77,17 +112,6 @@ export async function fetchOpenCodeUsage(baseUrl: string = DEFAULT_BASE_URL): Pr
 	const history = historyRaw ? JSON.parse(historyRaw) : [];
 	const perf = perfRaw ? JSON.parse(perfRaw) : [];
 
-	const modelPerf = (Array.isArray(perf) ? perf : []).map((p: any) => ({
-		model: p.model ?? 'unknown',
-		count: p.count ?? 0,
-		success: p.success ?? 0,
-		failed: p.failed ?? 0,
-		avgMs: p.avg_ms ?? 0,
-		p50Ms: p.p50_ms ?? 0,
-		p90Ms: p.p90_ms ?? 0,
-		p99Ms: p.p99_ms ?? 0,
-	}));
-
 	const allHistory: HistoryEntry[] = (Array.isArray(history) ? history : []).map((h: any) => ({
 		id: h.id ?? 0,
 		model: h.model ?? 'unknown',
@@ -100,6 +124,51 @@ export async function fetchOpenCodeUsage(baseUrl: string = DEFAULT_BASE_URL): Pr
 		streaming: h.streaming ?? false,
 		success: h.success ?? false,
 	}));
+
+	const modelPerf = (Array.isArray(perf) ? perf : []).map((p: any) => ({
+		model: p.model ?? 'unknown',
+		count: p.count ?? 0,
+		success: p.success ?? 0,
+		failed: p.failed ?? 0,
+		avgMs: p.avg_ms ?? 0,
+		p50Ms: p.p50_ms ?? 0,
+		p90Ms: p.p90_ms ?? 0,
+		p99Ms: p.p99_ms ?? 0,
+	}));
+
+	return { metrics, history: allHistory, perf: modelPerf };
+}
+
+export async function fetchOpenCodeUsage(baseUrl: string = DEFAULT_BASE_URL): Promise<OpenCodeUsageData> {
+	let allHistory: HistoryEntry[];
+	let modelPerf: any[] = [];
+	let metrics: any = { proxy_running: true, requests_received: 0, requests_success: 0, requests_failed: 0, model_counts: {} };
+
+	try {
+		allHistory = await readFromDB();
+	} catch {
+		const httpData = await fetchFromHTTP(baseUrl);
+		allHistory = httpData.history;
+		modelPerf = httpData.perf;
+		metrics = httpData.metrics;
+	}
+
+	if (modelPerf.length === 0) {
+		try {
+			const perfRaw = await httpGet(`${baseUrl}/api/perf/models?range=24h`);
+			const perf = JSON.parse(perfRaw);
+			modelPerf = (Array.isArray(perf) ? perf : []).map((p: any) => ({
+				model: p.model ?? 'unknown',
+				count: p.count ?? 0,
+				success: p.success ?? 0,
+				failed: p.failed ?? 0,
+				avgMs: p.avg_ms ?? 0,
+				p50Ms: p.p50_ms ?? 0,
+				p90Ms: p.p90_ms ?? 0,
+				p99Ms: p.p99_ms ?? 0,
+			}));
+		} catch { /* perf optional */ }
+	}
 
 	const recentHistory = allHistory.slice(0, 50);
 
@@ -116,8 +185,10 @@ export async function fetchOpenCodeUsage(baseUrl: string = DEFAULT_BASE_URL): Pr
 	const thirtyDaysMs = 30 * 24 * 60 * 60 * 1000;
 
 	let spent5h = 0, spent7d = 0, spent30d = 0;
+	let successCount = 0;
 	for (const h of allHistory) {
 		if (!h.success) { continue; }
+		successCount++;
 		const ts = new Date(h.startTime).getTime();
 		if (isNaN(ts)) { continue; }
 		const age = now - ts;
@@ -151,9 +222,9 @@ export async function fetchOpenCodeUsage(baseUrl: string = DEFAULT_BASE_URL): Pr
 
 	return {
 		proxyRunning: metrics.proxy_running ?? true,
-		totalRequests: metrics.requests_received ?? 0,
-		totalSuccess: metrics.requests_success ?? 0,
-		totalFailed: metrics.requests_failed ?? 0,
+		totalRequests: allHistory.length,
+		totalSuccess: successCount,
+		totalFailed: allHistory.length - successCount,
 		modelCounts: metrics.model_counts ?? {},
 		modelPerf,
 		recentHistory,

@@ -2,7 +2,7 @@
   "name": "claude-opencode-usage-tracker",
   "displayName": "Claude + OpenCode Usage Tracker",
   "description": "Real-time monitoring of Claude Pro and OpenCode Go usage via routatic-proxy, with model mapping and cumulative stats",
-  "version": "2.0.2",
+  "version": "2.0.3",
   "publisher": "ProjetResurgence",
   "icon": "resources/icon.png",
   "license": "MIT",
