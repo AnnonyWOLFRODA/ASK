@@ -1,0 +1,126 @@
+{
+  "name": "claude-opencode-usage-tracker",
+  "displayName": "Claude + OpenCode Usage Tracker",
+  "description": "Real-time monitoring of Claude Pro and OpenCode Go usage via routatic-proxy, with model mapping and cumulative stats",
+  "version": "2.0.2",
+  "publisher": "ProjetResurgence",
+  "icon": "resources/icon.png",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.104.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "claude-usage-monitor.showPopup",
+        "title": "Usage: Show Panel"
+      },
+      {
+        "command": "claude-usage-monitor.refresh",
+        "title": "Usage: Refresh"
+      },
+      {
+        "command": "claude-usage-monitor.editMappings",
+        "title": "Usage: Edit Model Mappings"
+      }
+    ],
+    "configuration": {
+      "title": "Claude + OpenCode Usage Monitor",
+      "properties": {
+        "claude-usage-monitor.clockFormat": {
+          "type": "string",
+          "enum": ["auto", "12h", "24h"],
+          "default": "auto",
+          "description": "Clock format for reset times."
+        },
+        "claude-usage-monitor.statusBar": {
+          "type": "string",
+          "enum": ["5h", "7d", "both"],
+          "default": "5h",
+          "description": "Which quota windows to display in the status bar."
+        },
+        "claude-usage-monitor.statusBarColorFrom": {
+          "type": "string",
+          "enum": ["5h", "7d", "max"],
+          "default": "max",
+          "description": "Which window drives status bar color."
+        },
+        "claude-usage-monitor.warningThreshold": {
+          "type": "number",
+          "default": 60,
+          "minimum": 1,
+          "maximum": 99,
+          "description": "Warning threshold percentage (orange)."
+        },
+        "claude-usage-monitor.errorThreshold": {
+          "type": "number",
+          "default": 80,
+          "minimum": 1,
+          "maximum": 100,
+          "description": "Error threshold percentage (red)."
+        },
+        "claude-usage-monitor.routaticProxyUrl": {
+          "type": "string",
+          "default": "http://127.0.0.1:3445",
+          "description": "routatic-proxy dashboard URL for OpenCode usage data."
+        },
+        "claude-usage-monitor.modelMappings": {
+          "type": "array",
+          "default": [
+            { "claudeModel": "claude-opus-4", "openCodeModel": "glm-5.1", "family": "opus" },
+            { "claudeModel": "claude-sonnet-4", "openCodeModel": "kimi-k2.6", "family": "sonnet" },
+            { "claudeModel": "claude-haiku-3.5", "openCodeModel": "qwen3.7-plus", "family": "haiku" }
+          ],
+          "description": "Model mapping between Claude and OpenCode models."
+        }
+      }
+    },
+    "icons": {
+      "claude-icon": {
+        "description": "Claude AI icon",
+        "default": {
+          "fontPath": "./resources/Glyphter.woff",
+          "fontCharacter": "\\005E"
+        }
+      }
+    }
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run package",
+    "compile": "npm run check-types && npm run lint && node esbuild.js",
+    "watch": "npm-run-all -p watch:*",
+    "watch:esbuild": "node esbuild.js --watch",
+    "watch:tsc": "tsc --noEmit --watch --project tsconfig.json",
+    "package": "npm run check-types && npm run lint && node esbuild.js --production",
+    "compile-tests": "tsc -p . --outDir out",
+    "watch-tests": "tsc -p . -w --outDir out",
+    "pretest": "npm run compile-tests && npm run compile && npm run lint",
+    "check-types": "tsc --noEmit",
+    "lint": "eslint src",
+    "test": "vscode-test"
+  },
+  "devDependencies": {
+    "@types/mocha": "^10.0.10",
+    "@types/node": "^22.18.8",
+    "@types/vscode": "^1.104.0",
+    "@typescript-eslint/eslint-plugin": "^8.45.0",
+    "@typescript-eslint/parser": "^8.45.0",
+    "@vscode/test-cli": "^0.0.11",
+    "@vscode/test-electron": "^2.5.2",
+    "esbuild": "^0.25.10",
+    "eslint": "^9.36.0",
+    "npm-run-all": "^4.1.5",
+    "typescript": "^5.9.3",
+    "webfont": "^11.2.26"
+  },
+  "dependencies": {
+    "chokidar": "^4.0.3"
+  }
+}
