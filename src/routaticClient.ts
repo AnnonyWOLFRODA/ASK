@@ -238,9 +238,9 @@ export async function fetchOpenCodeUsage(baseUrl: string = DEFAULT_BASE_URL): Pr
 }
 
 const DEFAULT_MAPPINGS: ModelMapping[] = [
-	{ claudeModel: 'claude-opus-4', openCodeModel: 'glm-5.1', family: 'opus' },
-	{ claudeModel: 'claude-sonnet-4', openCodeModel: 'kimi-k2.6', family: 'sonnet' },
-	{ claudeModel: 'claude-haiku-3.5', openCodeModel: 'qwen3.7-plus', family: 'haiku' },
+	{ claudeModel: 'claude-opus-5', openCodeModel: 'kimi-k3', family: 'opus' },
+	{ claudeModel: 'claude-sonnet-5', openCodeModel: 'minimax-m3', family: 'sonnet' },
+	{ claudeModel: 'claude-haiku-4.5', openCodeModel: 'deepseek-v4-flash', family: 'haiku' },
 ];
 
 export function getDefaultMappings(): ModelMapping[] {
