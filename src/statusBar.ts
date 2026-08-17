@@ -1,182 +1,241 @@
 import * as vscode from 'vscode';
-import { CombinedUsageData, QuotaBucket, CostBucket } from './types';
-
-type StatusBarMode = '5h' | '7d' | 'both';
-type ColorSource = '5h' | '7d' | 'max';
-
-interface StatusBarConfig {
-	mode: StatusBarMode;
-	colorSource: ColorSource;
-	warningThreshold: number;
-	errorThreshold: number;
-}
-
-function readConfig(): StatusBarConfig {
-	const cfg = vscode.workspace.getConfiguration('claude-usage-monitor');
-	return {
-		mode: cfg.get<StatusBarMode>('statusBar', '5h'),
-		colorSource: cfg.get<ColorSource>('statusBarColorFrom', 'max'),
-		warningThreshold: cfg.get<number>('warningThreshold', 60),
-		errorThreshold: cfg.get<number>('errorThreshold', 80),
-	};
-}
+import { readConfig, windowPreference, CONFIG_SECTION } from './config';
+import { selectWindow, type QuotaWindow } from './providers/types';
+import type { CombinedState, ProviderState } from './registry';
 
 function timeAgo(date: Date): string {
 	const sec = Math.floor((Date.now() - date.getTime()) / 1000);
-	if (sec < 60) { return 'just now'; }
-	if (sec < 3600) { const m = Math.floor(sec / 60); return `${m}m ago`; }
-	const h = Math.floor(sec / 3600);
-	return `${h}h ago`;
+	if (sec < 60) {
+		return 'just now';
+	}
+	if (sec < 3600) {
+		return `${Math.floor(sec / 60)}m ago`;
+	}
+	return `${Math.floor(sec / 3600)}h ago`;
 }
 
-function formatTimeRemaining(resetsAt: string): string {
-	const ms = new Date(resetsAt).getTime() - Date.now();
-	if (ms <= 0) { return 'resetting'; }
-	const totalMin = Math.floor(ms / 60_000);
+export function formatTimeRemaining(resetsAt: Date | null): string {
+	if (!resetsAt) {
+		return 'unknown';
+	}
+	const ms = resetsAt.getTime() - Date.now();
+	if (ms <= 0) {
+		return 'resetting';
+	}
+	const totalMin = Math.floor(ms / 60000);
 	const h = Math.floor(totalMin / 60);
 	const m = totalMin % 60;
 	if (h >= 24) {
-		return new Date(resetsAt).toLocaleString(undefined, { weekday: 'short', hour: 'numeric', minute: '2-digit' });
+		return resetsAt.toLocaleString(undefined, {
+			weekday: 'short',
+			hour: 'numeric',
+			minute: '2-digit',
+		});
 	}
 	return h > 0 ? `${h}h ${m}m` : `${m}m`;
 }
 
-function utilizationColor(pct: number, warnT: number, errT: number): vscode.ThemeColor | undefined {
-	if (pct >= errT) { return new vscode.ThemeColor('statusBarItem.errorBackground'); }
-	if (pct >= warnT) { return new vscode.ThemeColor('statusBarItem.warningBackground'); }
-	return undefined;
-}
-
-function pickColorPct(colorSource: ColorSource, fh: QuotaBucket, sd: QuotaBucket | null): number {
-	switch (colorSource) {
-		case '5h': return fh.utilization;
-		case '7d': return sd ? sd.utilization : fh.utilization;
-		case 'max': return sd ? Math.max(fh.utilization, sd.utilization) : fh.utilization;
+export function formatTokens(tokens: number): string {
+	if (tokens >= 1e9) {
+		return `${(tokens / 1e9).toFixed(2)}B`;
 	}
-}
-
-function formatTokens(tokens: number): string {
-	if (tokens >= 1_000_000) { return `${(tokens / 1_000_000).toFixed(1)}M`; }
-	if (tokens >= 1_000) { return `${(tokens / 1_000).toFixed(1)}K`; }
+	if (tokens >= 1e6) {
+		return `${(tokens / 1e6).toFixed(1)}M`;
+	}
+	if (tokens >= 1e3) {
+		return `${(tokens / 1e3).toFixed(1)}K`;
+	}
 	return `${tokens}`;
 }
 
+function utilizationColor(pct: number, warnT: number, errT: number): vscode.ThemeColor | undefined {
+	if (pct >= errT) {
+		return new vscode.ThemeColor('statusBarItem.errorBackground');
+	}
+	if (pct >= warnT) {
+		return new vscode.ThemeColor('statusBarItem.warningBackground');
+	}
+	return undefined;
+}
+
+/** Two-letter tag used when the bar shows each provider separately. */
+const SHORT_TAG: Record<string, string> = {
+	claude: 'CL',
+	codex: 'CX',
+	routatic: 'OC',
+};
+
 export class StatusBarManager {
 	private item: vscode.StatusBarItem;
-	private lastCombined: CombinedUsageData | null = null;
+	private lastCombined: CombinedState | null = null;
 	private configSub: vscode.Disposable;
 
 	constructor() {
 		this.item = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
 		this.item.command = 'claude-usage-monitor.showPopup';
 		this.item.show();
-
 		this.configSub = vscode.workspace.onDidChangeConfiguration((e) => {
-			if (e.affectsConfiguration('claude-usage-monitor') && this.lastCombined) {
+			if (e.affectsConfiguration(CONFIG_SECTION) && this.lastCombined) {
 				this.update(this.lastCombined);
 			}
 		});
 	}
 
-	public update(combined: CombinedUsageData) {
+	update(combined: CombinedState): void {
 		this.lastCombined = combined;
-		const { claude, openCode, cumulativeTokens, cumulativeRequests, claudeError, openCodeError } = combined;
-		const hasError = claudeError || openCodeError;
+		const cfg = readConfig();
+		const { aggregate, providers } = combined;
+		const active = providers.filter((p) => p.active && p.snapshot);
+		const hasError = providers.some((p) => p.active && p.error);
 
-		const fh = claude?.fiveHour;
-		const sd = claude?.sevenDay;
-		const oc5h = openCode?.fiveHour;
-
-		if (!fh && !openCode) {
-			this.item.text = '$(claude-icon) No data';
-			this.item.tooltip = 'No usage data available yet';
-			this.item.backgroundColor = undefined;
+		if (aggregate.percent === null) {
+			const detectedButOff = providers.filter((p) => p.detected && !p.enabled);
+			this.item.text = hasError ? '$(claude-icon) Error $(warning)' : '$(claude-icon) No data';
+			this.item.backgroundColor = hasError
+				? new vscode.ThemeColor('statusBarItem.warningBackground')
+				: undefined;
+			this.item.tooltip = this.buildTooltip(combined, cfg.warningThreshold, cfg.errorThreshold);
+			if (!hasError && detectedButOff.length > 0) {
+				this.item.text = '$(claude-icon) Off';
+			}
 			return;
 		}
 
-		const { mode, colorSource, warningThreshold, errorThreshold } = readConfig();
-
-		const claudePct = fh ? fh.utilization : 0;
-		const ocPct = oc5h ? oc5h.percentage : 0;
-		const combinedPct = fh && oc5h ? (claudePct + ocPct) / 2 : claudePct || ocPct;
-
-		let text = '$(claude-icon)';
-		text += ` ${combinedPct.toFixed(0)}%`;
-
-		if (fh && (mode === '5h' || mode === 'both')) {
-			text += ` · ${formatTimeRemaining(fh.resetsAt)}`;
+		let text: string;
+		if (cfg.aggregate === 'perProvider') {
+			text =
+				'$(claude-icon) ' +
+				aggregate.contributors
+					.map((c) => `${SHORT_TAG[c.id] ?? c.id} ${c.percent.toFixed(0)}%`)
+					.join(' · ');
+		} else {
+			text = `$(claude-icon) ${aggregate.percent.toFixed(0)}%`;
+			if (aggregate.contributors.length > 1) {
+				text += ` (${aggregate.contributors.length})`;
+			}
 		}
 
-		if (hasError) { text += ' $(warning)'; }
-		this.item.text = text;
+		// Countdown of the soonest reset among the windows the user cares about.
+		const soonest = this.soonestReset(active, cfg.mode);
+		if (soonest) {
+			text += ` · ${formatTimeRemaining(soonest)}`;
+		}
+		if (hasError) {
+			text += ' $(warning)';
+		}
 
-		const colorPct = combinedPct;
+		this.item.text = text;
 		this.item.backgroundColor = hasError
 			? new vscode.ThemeColor('statusBarItem.warningBackground')
-			: utilizationColor(colorPct, warningThreshold, errorThreshold);
+			: utilizationColor(aggregate.percent, cfg.warningThreshold, cfg.errorThreshold);
+		this.item.tooltip = this.buildTooltip(combined, cfg.warningThreshold, cfg.errorThreshold);
+	}
 
-		const bar = (p: number) => {
-			const filled = Math.round(Math.min(p, 100) / 10);
-			const color = p >= errorThreshold ? '🔴' : p >= warningThreshold ? '🟡' : '🟢';
-			return `[${('█'.repeat(filled)).padEnd(10, '—')}] ${p.toFixed(0)}% ${color}`;
-		};
+	private soonestReset(active: ProviderState[], mode: '5h' | '7d' | 'both'): Date | null {
+		const preference = mode === '7d' ? 'long' : 'short';
+		let soonest: Date | null = null;
+		for (const state of active) {
+			const candidates: (QuotaWindow | null)[] =
+				mode === 'both'
+					? [
+							selectWindow(state.snapshot!.windows, 'short'),
+							selectWindow(state.snapshot!.windows, 'long'),
+						]
+					: [selectWindow(state.snapshot!.windows, preference)];
+			for (const window of candidates) {
+				if (window?.resetsAt && (!soonest || window.resetsAt < soonest)) {
+					soonest = window.resetsAt;
+				}
+			}
+		}
+		return soonest;
+	}
 
-		const costBar = (bucket: CostBucket) => {
-			const p = bucket.percentage;
+	private buildTooltip(
+		combined: CombinedState,
+		warnT: number,
+		errT: number,
+	): vscode.MarkdownString {
+		const bar = (p: number, right: string) => {
 			const filled = Math.round(Math.min(p, 100) / 10);
-			const color = p >= errorThreshold ? '🔴' : p >= warningThreshold ? '🟡' : '🟢';
-			return `[${('█'.repeat(filled)).padEnd(10, '—')}] $${bucket.spent.toFixed(2)} / $${bucket.limit} ${color}`;
+			const color = p >= errT ? '🔴' : p >= warnT ? '🟡' : '🟢';
+			return `[${'█'.repeat(filled).padEnd(10, '—')}] ${right} ${color}`;
 		};
 
 		const lines: string[] = ['$(claude-icon) **Usage Monitor**', '---'];
 
-		if (fh) {
-			lines.push('**Claude Pro**', '');
-			lines.push(`**5-Hour** \`${bar(fh.utilization)}\``, `↻ ${formatTimeRemaining(fh.resetsAt)}`);
-			if (sd) { lines.push(`**7-Day** \`${bar(sd.utilization)}\``, `↻ ${formatTimeRemaining(sd.resetsAt)}`); }
-			if (claude?.sevenDaySonnet) { lines.push(`**Sonnet** \`${bar(claude.sevenDaySonnet.utilization)}\``); }
-			if (claude?.sevenDayOpus) { lines.push(`**Opus** \`${bar(claude.sevenDayOpus.utilization)}\``); }
+		for (const state of combined.providers) {
+			if (!state.detected) {
+				continue;
+			}
+			if (!state.enabled) {
+				lines.push(`**${state.label}** — _disabled_`);
+				continue;
+			}
+			if (!state.snapshot) {
+				lines.push(`**${state.label}** — ${state.error ? '⚠️ ' + state.error : 'no data yet'}`);
+				continue;
+			}
+			const plan = state.snapshot.plan ? ` · ${state.snapshot.plan}` : '';
+			lines.push(`**${state.label}**${plan}`, '');
+			for (const window of state.snapshot.windows) {
+				if (window.secondary) {
+					continue;
+				}
+				const right = window.detail ?? `${window.percent.toFixed(0)}%`;
+				lines.push(`**${window.label}** \`${bar(window.percent, right)}\``);
+				if (window.resetsAt) {
+					lines.push(`↻ ${formatTimeRemaining(window.resetsAt)}`);
+				}
+			}
+			if (state.error) {
+				lines.push(`⚠️ _${state.error}_`);
+			}
+			lines.push('---');
 		}
 
-		if (openCode) {
-			lines.push('', '---', '**OpenCode Go**', '');
-			if (openCode.fiveHour) { lines.push(`**5-Hour** \`${costBar(openCode.fiveHour)}\``); }
-			if (openCode.weekly) { lines.push(`**Weekly** \`${costBar(openCode.weekly)}\``); }
-			if (openCode.monthly) { lines.push(`**Monthly** \`${costBar(openCode.monthly)}\``); }
-			lines.push(`Requests: **${openCode.totalRequests}** · Tokens: **${formatTokens(cumulativeTokens)}**`);
+		const notDetected = combined.providers.filter((p) => !p.detected);
+		if (notDetected.length > 0) {
+			lines.push(`_Not detected: ${notDetected.map((p) => p.label).join(', ')}_`);
 		}
 
-		if (fh && openCode) {
-			lines.push('', '---', '**Combined**', '');
-			lines.push(`Average quota: **${combinedPct.toFixed(0)}%**`);
-			lines.push(`Total requests: **${cumulativeRequests}**`);
+		const agg = combined.aggregate;
+		if (agg.percent !== null && agg.contributors.length > 1) {
+			const verb = agg.mode === 'max' ? 'Highest' : 'Average';
+			lines.push(
+				`**Combined** · ${verb} across ${agg.contributors.length} providers: **${agg.percent.toFixed(0)}%**`,
+				agg.contributors.map((c) => `${c.label} ${c.percent.toFixed(0)}%`).join(' · '),
+			);
+		}
+		if (combined.cumulativeTokens > 0) {
+			lines.push(`Tokens: **${formatTokens(combined.cumulativeTokens)}**`);
 		}
 
-		if (hasError) {
-			lines.push('', `⚠️ *${claudeError ? 'Claude' : 'OpenCode'} poll failed — cached data shown*`);
-		}
-
-		lines.push(`\n---\n_Updated ${timeAgo(claude?.fetchedAt ?? openCode?.fetchedAt ?? new Date())} · Click to open panel_`);
+		lines.push(
+			`\n---\n_Updated ${combined.fetchedAt ? timeAgo(combined.fetchedAt) : 'never'} · Click to open panel_`,
+		);
 
 		const md = new vscode.MarkdownString(lines.join('\n\n'));
 		md.supportThemeIcons = true;
-		this.item.tooltip = md;
+		return md;
 	}
 
-	public showInitializing() {
+	showInitializing(): void {
 		this.item.text = '$(claude-icon) Connecting…';
 		this.item.tooltip = 'Fetching usage data…';
 		this.item.backgroundColor = undefined;
 	}
 
-	public showError(message: string) {
+	showError(message: string): void {
 		this.item.text = '$(claude-icon) Error';
 		this.item.backgroundColor = new vscode.ThemeColor('statusBarItem.errorBackground');
 		this.item.tooltip = message;
 	}
 
-	public dispose() {
+	dispose(): void {
 		this.item.dispose();
 		this.configSub.dispose();
 	}
 }
+
+export { windowPreference };

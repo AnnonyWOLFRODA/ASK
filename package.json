@@ -1,8 +1,8 @@
 {
   "name": "claude-opencode-usage-tracker",
-  "displayName": "Claude + OpenCode Usage Tracker",
-  "description": "Real-time monitoring of Claude Pro and OpenCode Go usage via routatic-proxy, with model mapping and cumulative stats",
-  "version": "2.0.4",
+  "displayName": "AI Usage Tracker — Claude · Codex · OpenCode",
+  "description": "Real-time quota monitoring for Claude Pro/Max, OpenAI Codex and OpenCode Go (routatic), with per-provider detection, toggles and a combined status-bar total",
+  "version": "3.0.0",
   "publisher": "ProjetResurgence",
   "icon": "resources/icon.png",
   "license": "MIT",
@@ -27,30 +27,104 @@
         "title": "Usage: Refresh"
       },
       {
+        "command": "claude-usage-monitor.toggleProviders",
+        "title": "Usage: Enable / Disable Providers"
+      },
+      {
         "command": "claude-usage-monitor.editMappings",
         "title": "Usage: Edit Model Mappings"
       }
     ],
     "configuration": {
-      "title": "Claude + OpenCode Usage Monitor",
+      "title": "AI Usage Tracker",
       "properties": {
+        "claude-usage-monitor.providers.claude.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Count Claude Pro/Max usage in the status bar total. Detected from ~/.claude/.credentials.json (or the macOS Keychain)."
+        },
+        "claude-usage-monitor.providers.codex.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Count OpenAI Codex usage in the status bar total. Detected from the codex binary plus ~/.codex/auth.json."
+        },
+        "claude-usage-monitor.providers.routatic.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Count OpenCode Go usage via routatic-proxy in the status bar total. Detected from the routatic-proxy SQLite database."
+        },
+        "claude-usage-monitor.codexPath": {
+          "type": "string",
+          "default": "",
+          "description": "Path to the codex binary. Leave blank to auto-detect (PATH, then the ChatGPT editor extension, then ~/.codex/bin)."
+        },
+        "claude-usage-monitor.routaticDbPath": {
+          "type": "string",
+          "default": "",
+          "description": "Path to the routatic-proxy SQLite database. Leave blank for ~/.local/share/routatic-proxy/data.db."
+        },
+        "claude-usage-monitor.routaticLimits.fiveHour": {
+          "type": "number",
+          "default": 12,
+          "minimum": 1,
+          "description": "Assumed 5-hour spend budget (USD) used to turn routatic cost into a percentage."
+        },
+        "claude-usage-monitor.routaticLimits.weekly": {
+          "type": "number",
+          "default": 30,
+          "minimum": 1,
+          "description": "Assumed weekly spend budget (USD) for routatic usage."
+        },
+        "claude-usage-monitor.routaticLimits.monthly": {
+          "type": "number",
+          "default": 60,
+          "minimum": 1,
+          "description": "Assumed monthly spend budget (USD) for routatic usage."
+        },
+        "claude-usage-monitor.statusBarAggregate": {
+          "type": "string",
+          "enum": [
+            "average",
+            "max",
+            "perProvider"
+          ],
+          "enumDescriptions": [
+            "Mean utilisation across connected providers",
+            "Highest utilisation among connected providers",
+            "One percentage per connected provider"
+          ],
+          "default": "average",
+          "description": "How the status bar combines the connected providers."
+        },
         "claude-usage-monitor.clockFormat": {
           "type": "string",
-          "enum": ["auto", "12h", "24h"],
+          "enum": [
+            "auto",
+            "12h",
+            "24h"
+          ],
           "default": "auto",
           "description": "Clock format for reset times."
         },
         "claude-usage-monitor.statusBar": {
           "type": "string",
-          "enum": ["5h", "7d", "both"],
+          "enum": [
+            "5h",
+            "7d",
+            "both"
+          ],
           "default": "5h",
-          "description": "Which quota windows to display in the status bar."
+          "description": "Which quota window drives the countdown shown in the status bar."
         },
         "claude-usage-monitor.statusBarColorFrom": {
           "type": "string",
-          "enum": ["5h", "7d", "max"],
+          "enum": [
+            "5h",
+            "7d",
+            "max"
+          ],
           "default": "max",
-          "description": "Which window drives status bar color."
+          "description": "Which quota window each provider contributes to the status bar percentage and colour."
         },
         "claude-usage-monitor.warningThreshold": {
           "type": "number",
@@ -66,17 +140,24 @@
           "maximum": 100,
           "description": "Error threshold percentage (red)."
         },
-        "claude-usage-monitor.routaticProxyUrl": {
-          "type": "string",
-          "default": "http://127.0.0.1:3445",
-          "description": "routatic-proxy dashboard URL for OpenCode usage data."
-        },
         "claude-usage-monitor.modelMappings": {
           "type": "array",
           "default": [
-            { "claudeModel": "claude-opus-4", "openCodeModel": "glm-5.1", "family": "opus" },
-            { "claudeModel": "claude-sonnet-4", "openCodeModel": "kimi-k2.6", "family": "sonnet" },
-            { "claudeModel": "claude-haiku-3.5", "openCodeModel": "qwen3.7-plus", "family": "haiku" }
+            {
+              "claudeModel": "claude-opus-5",
+              "openCodeModel": "kimi-k3",
+              "family": "opus"
+            },
+            {
+              "claudeModel": "claude-sonnet-5",
+              "openCodeModel": "minimax-m3",
+              "family": "sonnet"
+            },
+            {
+              "claudeModel": "claude-haiku-4.5",
+              "openCodeModel": "deepseek-v4-flash",
+              "family": "haiku"
+            }
           ],
           "description": "Model mapping between Claude and OpenCode models."
         }
@@ -104,7 +185,8 @@
     "pretest": "npm run compile-tests && npm run compile && npm run lint",
     "check-types": "tsc --noEmit",
     "lint": "eslint src",
-    "test": "vscode-test"
+    "test": "vscode-test",
+    "vsix": "npm run package && npx --yes @vscode/vsce package --no-dependencies"
   },
   "devDependencies": {
     "@types/mocha": "^10.0.10",
@@ -120,7 +202,20 @@
     "typescript": "^5.9.3",
     "webfont": "^11.2.26"
   },
-  "dependencies": {
-    "chokidar": "^4.0.3"
-  }
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/AnnonyWOLFRODA/COCRUTV.git"
+  },
+  "bugs": {
+    "url": "https://github.com/AnnonyWOLFRODA/COCRUTV/issues"
+  },
+  "homepage": "https://github.com/AnnonyWOLFRODA/COCRUTV#readme",
+  "keywords": [
+    "claude",
+    "codex",
+    "opencode",
+    "usage",
+    "quota",
+    "status bar"
+  ]
 }
