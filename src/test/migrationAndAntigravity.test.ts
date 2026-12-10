@@ -313,6 +313,9 @@ describe('COCRUTV -> ASK migration, invisible compatibility aliases & Antigravit
 			stdio: 'ignore',
 			windowsHide: true,
 		});
+		const dummyExitPromise = new Promise<void>((resolve) => {
+			dummyDaemon.once('exit', () => resolve());
+		});
 		assert.ok(dummyDaemon.pid, 'Expected live child PID for legacy daemon test');
 
 		try {
@@ -353,7 +356,9 @@ describe('COCRUTV -> ASK migration, invisible compatibility aliases & Antigravit
 			assert.strictEqual(res.sqliteIntegrityOk, true, 'Migrated SQLite DB must pass PRAGMA integrity_check');
 			assert.strictEqual(fs.existsSync(path.join(targetDir, 'daemon.json')), false, 'Stale legacy daemon.json must not be copied');
 
-			// Confirm legacy daemon process is actually gone
+			// Allow Node event loop to reap child exit status on POSIX, then confirm process is gone
+			await Promise.race([dummyExitPromise, new Promise((r) => setTimeout(r, 1500))]);
+			assert.ok(dummyDaemon.exitCode !== null || dummyDaemon.signalCode !== null, 'Legacy daemon must have exited');
 			let stillAlive = false;
 			try {
 				process.kill(dummyDaemon.pid, 0);

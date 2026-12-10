@@ -152,10 +152,25 @@ function isPidAliveSync(pid: number): boolean {
 	}
 	try {
 		process.kill(pid, 0);
-		return true;
 	} catch {
 		return false;
 	}
+	// On Linux, a terminated child awaiting waitpid() is a zombie ('Z') and still responds to kill(pid, 0)
+	if (process.platform === 'linux') {
+		try {
+			const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf-8');
+			const closeParen = stat.lastIndexOf(')');
+			if (closeParen >= 0) {
+				const stateChar = stat.slice(closeParen + 2, closeParen + 3);
+				if (stateChar === 'Z' || stateChar === 'X') {
+					return false;
+				}
+			}
+		} catch {
+			return false;
+		}
+	}
+	return true;
 }
 
 function sleepSync(ms: number): void {
