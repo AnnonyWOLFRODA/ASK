@@ -1,4 +1,5 @@
-import { randomUUID } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
+import * as fs from 'fs';
 import * as path from 'path';
 import type { AgentCoordinator } from './agentCoordinator';
 import { redactSecrets } from './config';
@@ -32,10 +33,60 @@ import {
 } from './qualificationLoop';
 import type { StateStore } from './stateStore';
 import {
+	detectExternalWorktreeDrift,
+	detectSubmoduleViolations,
+	detectSymlinkEscapes,
+	snapshotRepoIntegrity,
+	snapshotWorktreeState,
+	verifyUserRepoUntouched,
 	WorkspaceIsolationManager,
 	type IntegrationResult,
+	type RepoIntegritySnapshot,
 	type TaskWorkspaceContext,
+	type WorktreeStateFingerprint,
 } from './workspaceIsolation';
+
+export type PlanningMode = 'explicit_tasks' | 'deterministic_workflow' | 'llm_assisted';
+export type TaskExecutionKind = 'deterministic_mechanical' | 'delegated_agent';
+export type DeterministicWorkflowPreset = 'implement_and_audit' | 'contract_fanout' | 'test_and_fix';
+
+export interface GrantedApprovalRecord {
+	approvalId: string;
+	kind: SensitiveActionKind;
+	scopeHash: string;
+	grantedAt: number;
+	expiresAt: number;
+	consumedAt?: number;
+}
+
+export interface MissionDagRevision {
+	id: string;
+	reason: string;
+	addedTasks: string[];
+	updatedTasks: string[];
+	removedTasks: string[];
+	revisedAt: number;
+}
+
+export interface ProjectPlanningSnapshot {
+	workspaceRoot: string;
+	topLevelEntries: string[];
+	packageName?: string;
+	scripts: Record<string, string>;
+	workspaces: string[];
+	submodules: string[];
+	detectedTestCommand?: string;
+	detectedBuildCommand?: string;
+	detectedLintCommand?: string;
+}
+
+export interface RecoveryReport {
+	recoveredMissions: number;
+	recoveredTasks: number;
+	reconciledLivePids: number[];
+	reconciledDeadPids: number[];
+	releasedOrphanLocks: number;
+}
 
 /** Explicit work lifecycle distinguishing implemented, tested, audited, integrated, and published work. */
 export type WorkLifecycleStage =
@@ -113,12 +164,16 @@ export interface MissionTask {
 	qualificationCriteria: QualificationCriterion[];
 	/** Contract IDs or names produced by this task for downstream tasks. */
 	contractOutputs?: string[];
+	/** Distinguishes deterministic mechanical steps from specialized LLM-delegated agent work. */
+	executionKind?: TaskExecutionKind;
 	status: TaskStatus;
 	stage: WorkLifecycleStage;
 	branchName?: string;
 	baseBranch?: string;
 	worktreePath?: string;
 	commitSha?: string;
+	activePid?: number;
+	lastWorktreeState?: WorktreeStateFingerprint;
 	filesModified: string[];
 	attempts: TaskAttemptRecord[];
 	artifacts: TaskContractArtifact[];
@@ -126,6 +181,7 @@ export interface MissionTask {
 	lastError?: string;
 	pendingApprovalId?: string;
 	approvedActions: SensitiveActionKind[];
+	grantedApprovals?: GrantedApprovalRecord[];
 	startedAt?: number;
 	completedAt?: number;
 	updatedAt: number;
@@ -140,7 +196,10 @@ export interface MissionApprovalRequest {
 	prompt: string;
 	reason: string;
 	contextSummary: string;
-	status: 'pending' | 'approved' | 'rejected';
+	scopeHash?: string;
+	expiresAt?: number;
+	consumedAt?: number;
+	status: 'pending' | 'approved' | 'rejected' | 'expired';
 	decisionNote?: string;
 	createdAt: number;
 	decidedAt?: number;
@@ -151,11 +210,16 @@ export interface MissionRecord {
 	title: string;
 	objective: string;
 	workspaceRoot: string;
+	planningMode?: PlanningMode;
+	orchestratorModel?: Partial<ModelAssignment>;
 	status: MissionStatus;
 	stage: WorkLifecycleStage;
 	policyOverride?: PartialAskPolicyConfig;
+	repoBaseline?: RepoIntegritySnapshot;
 	tasks: MissionTask[];
 	artifacts: TaskContractArtifact[];
+	dagRevisions?: MissionDagRevision[];
+	appliedOperationIds?: string[];
 	integration?: IntegrationResult;
 	consolidationSummary?: string;
 	executionModesObserved: ExecutionMode[];
@@ -179,6 +243,7 @@ export interface CreateTaskInput {
 	assignmentOverride?: Partial<ModelAssignment>;
 	qualificationCriteria?: QualificationCriterion[];
 	contractOutputs?: string[];
+	executionKind?: TaskExecutionKind;
 }
 
 export interface CreateMissionInput {
@@ -187,6 +252,24 @@ export interface CreateMissionInput {
 	workspaceRoot: string;
 	tasks?: CreateTaskInput[];
 	policyOverride?: PartialAskPolicyConfig;
+	planningMode?: PlanningMode;
+	workflowPreset?: DeterministicWorkflowPreset;
+	orchestratorModel?: Partial<ModelAssignment>;
+}
+
+export interface MissionDagRevisionInput {
+	reason: string;
+	addTasks?: CreateTaskInput[];
+	updateTasks?: Array<{
+		id: string;
+		title?: string;
+		description?: string;
+		dependsOn?: string[];
+		writeScopes?: string[];
+		assignmentOverride?: Partial<ModelAssignment>;
+		qualificationCriteria?: QualificationCriterion[];
+	}>;
+	removeTaskIds?: string[];
 }
 
 export type OrchestratorEvent =
@@ -255,6 +338,202 @@ export function validateAndSortTaskDag(tasks: MissionTask[]): MissionTask[] {
 		visit(t.id);
 	}
 	return sorted;
+}
+
+/** Computes a deterministic scope hash tying an approval strictly to its mission, task, action, and command. */
+export function computeApprovalScopeHash(params: {
+	missionId: string;
+	taskId?: string;
+	kind: SensitiveActionKind | 'arbitration';
+	command?: string;
+	targetSummary?: string;
+}): string {
+	return createHash('sha256')
+		.update(
+			JSON.stringify({
+				missionId: params.missionId,
+				taskId: params.taskId ?? '',
+				kind: params.kind,
+				command: (params.command ?? '').trim(),
+				targetSummary: (params.targetSummary ?? '').trim(),
+			}),
+		)
+		.digest('hex')
+		.slice(0, 24);
+}
+
+/** Deterministic, secret-free project inspection used by both deterministic workflows and LLM-assisted planning. */
+export function inspectProjectForPlanning(workspaceRoot: string): ProjectPlanningSnapshot {
+	const root = path.resolve(workspaceRoot);
+	const ignore = new Set(['.git', 'node_modules', 'dist', 'out', 'build', '.venv', '__pycache__']);
+	let topLevelEntries: string[] = [];
+	try {
+		topLevelEntries = fs
+			.readdirSync(root, { withFileTypes: true })
+			.filter((d) => !ignore.has(d.name))
+			.slice(0, 40)
+			.map((d) => (d.isDirectory() ? `${d.name}/` : d.name))
+			.sort();
+	} catch {
+		topLevelEntries = [];
+	}
+
+	let packageName: string | undefined;
+	let scripts: Record<string, string> = {};
+	let workspaces: string[] = [];
+	const pkgPath = path.join(root, 'package.json');
+	if (fs.existsSync(pkgPath)) {
+		try {
+			const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf-8')) as {
+				name?: string;
+				scripts?: Record<string, string>;
+				workspaces?: string[] | { packages?: string[] };
+			};
+			packageName = pkg.name;
+			scripts = pkg.scripts ?? {};
+			if (Array.isArray(pkg.workspaces)) {
+				workspaces = pkg.workspaces.map(String);
+			} else if (pkg.workspaces && Array.isArray(pkg.workspaces.packages)) {
+				workspaces = pkg.workspaces.packages.map(String);
+			}
+		} catch {
+			/* ignore malformed package.json */
+		}
+	}
+
+	const submodules: string[] = [];
+	const gitmodulesPath = path.join(root, '.gitmodules');
+	if (fs.existsSync(gitmodulesPath)) {
+		try {
+			const raw = fs.readFileSync(gitmodulesPath, 'utf-8');
+			for (const m of raw.matchAll(/^\s*path\s*=\s*(.+)$/gm)) {
+				submodules.push(m[1].trim());
+			}
+		} catch {
+			/* ignore */
+		}
+	}
+
+	const detectedTestCommand = scripts.test
+		? 'npm test'
+		: scripts['test:unit']
+			? 'npm run test:unit'
+			: undefined;
+	const detectedBuildCommand = scripts.build
+		? 'npm run build'
+		: scripts.compile
+			? 'npm run compile'
+			: undefined;
+	const detectedLintCommand = scripts.lint ? 'npm run lint' : undefined;
+
+	return {
+		workspaceRoot: root,
+		topLevelEntries,
+		packageName,
+		scripts,
+		workspaces,
+		submodules,
+		detectedTestCommand,
+		detectedBuildCommand,
+		detectedLintCommand,
+	};
+}
+
+/** Builds a named predefined deterministic workflow (distinct from LLM-assisted planning). */
+export function buildDeterministicWorkflow(
+	objective: string,
+	preset: DeterministicWorkflowPreset,
+	snapshot?: ProjectPlanningSnapshot,
+): CreateTaskInput[] {
+	const clean = objective.trim();
+	const testCriteria: QualificationCriterion[] = snapshot?.detectedTestCommand
+		? [{ id: 'auto-test', kind: 'test', label: 'Project tests', command: snapshot.detectedTestCommand }]
+		: [];
+	if (preset === 'test_and_fix') {
+		return [
+			{
+				id: 'baseline-test',
+				title: 'Run baseline deterministic checks',
+				description: `Execute deterministic checks before fixes for: ${clean}`,
+				role: 'tester',
+				complexity: 'low',
+				dependsOn: [],
+				requiredCapabilities: ['deterministic'],
+				executionKind: 'deterministic_mechanical',
+				command: snapshot?.detectedTestCommand || 'node -v',
+				assignmentOverride: { provider: 'local', engine: 'deterministic-local', model: 'none', effort: 'low' },
+			},
+			{
+				id: 'apply-fix',
+				title: `Implement fix: ${clean.slice(0, 72)}`,
+				description: clean,
+				role: 'implementer',
+				complexity: 'medium',
+				dependsOn: ['baseline-test'],
+				requiredCapabilities: ['code_edit', 'shell_exec'],
+				executionKind: 'delegated_agent',
+				qualificationCriteria: testCriteria,
+			},
+			{
+				id: 'audit-fix',
+				title: 'Independent audit of fix',
+				description: `Independently audit the fix for: ${clean}`,
+				role: 'auditor',
+				complexity: 'high',
+				dependsOn: ['apply-fix'],
+				requiredCapabilities: ['audit'],
+				executionKind: 'delegated_agent',
+			},
+		];
+	}
+	if (preset === 'contract_fanout') {
+		return [
+			{
+				id: 'contract-spec',
+				title: 'Define shared API/interface contract',
+				description: `Author shared contract specification for: ${clean}`,
+				role: 'architect',
+				complexity: 'medium',
+				dependsOn: [],
+				requiredCapabilities: ['reasoning'],
+				executionKind: 'delegated_agent',
+				contractOutputs: ['shared-api-contract'],
+			},
+			{
+				id: 'consumer-a',
+				title: 'Implement consumer A against shared contract',
+				description: `Implement primary consumer according to contract for: ${clean}`,
+				role: 'implementer',
+				complexity: 'medium',
+				dependsOn: ['contract-spec'],
+				requiredCapabilities: ['code_edit'],
+				executionKind: 'delegated_agent',
+			},
+			{
+				id: 'consumer-b',
+				title: 'Implement consumer B against shared contract',
+				description: `Implement secondary consumer according to contract for: ${clean}`,
+				role: 'implementer',
+				complexity: 'medium',
+				dependsOn: ['contract-spec'],
+				requiredCapabilities: ['code_edit'],
+				executionKind: 'delegated_agent',
+			},
+			{
+				id: 'verify-integration',
+				title: 'Deterministic integration & contract verification',
+				description: 'Run deterministic verification across combined outputs',
+				role: 'tester',
+				complexity: 'low',
+				dependsOn: ['consumer-a', 'consumer-b'],
+				requiredCapabilities: ['deterministic'],
+				executionKind: 'deterministic_mechanical',
+				command: snapshot?.detectedTestCommand || 'node -v',
+				assignmentOverride: { provider: 'local', engine: 'deterministic-local', model: 'none', effort: 'low' },
+			},
+		];
+	}
+	return decomposeObjectiveDeterministically(clean);
 }
 
 /**
@@ -368,11 +647,19 @@ export class MissionOrchestrator {
 	}
 
 	/**
-	 * Crash/restart recovery: marks any previously in-flight `running`/`qualifying` tasks back to `ready`
-	 * while preserving ALL already-completed tasks, artifacts, branches, and approvals.
+	 * Crash/restart recovery with OS PID reconciliation:
+	 * - Inspects persisted `activePid` on in-flight tasks (live vs dead).
+	 * - Releases orphaned locks held by dead/interrupted task agents.
+	 * - Marks previously `running`/`qualifying` tasks back to `ready` while preserving ALL already-completed tasks, artifacts, branches, and approvals.
 	 */
-	recoverInterruptedOnStartup(): number {
-		let recovered = 0;
+	recoverInterruptedOnStartup(options: { terminateOrphans?: boolean } = {}): RecoveryReport {
+		const report: RecoveryReport = {
+			recoveredMissions: 0,
+			recoveredTasks: 0,
+			reconciledLivePids: [],
+			reconciledDeadPids: [],
+			releasedOrphanLocks: 0,
+		};
 		for (const mission of this.listMissions(200)) {
 			if (mission.status !== 'running') {
 				continue;
@@ -380,43 +667,69 @@ export class MissionOrchestrator {
 			let touched = false;
 			for (const task of mission.tasks) {
 				if (task.status === 'running' || task.status === 'qualifying') {
+					const agentId = `ask:${mission.id}:${task.id}`;
+					if (task.activePid && Number.isInteger(task.activePid) && task.activePid > 0) {
+						let alive = false;
+						try {
+							process.kill(task.activePid, 0);
+							alive = true;
+						} catch {
+							alive = false;
+						}
+						if (alive) {
+							report.reconciledLivePids.push(task.activePid);
+							if (options.terminateOrphans) {
+								try {
+									process.kill(task.activePid, 'SIGTERM');
+								} catch {
+									/* ignore */
+								}
+							}
+						} else {
+							report.reconciledDeadPids.push(task.activePid);
+						}
+						task.activePid = undefined;
+					}
+					report.releasedOrphanLocks += this.opts.lockEngine.releaseAgentLocks(agentId);
 					task.status = 'ready';
-					task.lastError = 'Interrupted by daemon restart; ready to resume';
+					task.lastError = 'Interrupted by daemon restart; reconciled and ready to resume';
+					task.logs.push('[recovery] Reconciled after daemon restart without re-running completed tasks');
 					task.updatedAt = Date.now();
 					touched = true;
+					report.recoveredTasks++;
 				}
 			}
 			if (touched || mission.status === 'running') {
 				mission.status = 'paused';
 				this.persistMission(mission);
-				recovered++;
+				report.recoveredMissions++;
 			}
 		}
-		return recovered;
+		this.expireStaleApprovals();
+		return report;
 	}
 
-	createMission(input: CreateMissionInput): MissionRecord {
-		const now = Date.now();
-		const id = `mission-${randomUUID().slice(0, 8)}`;
-		const workspaceRoot = path.resolve(input.workspaceRoot);
-		const rawTasks = input.tasks && input.tasks.length > 0
-			? input.tasks
-			: decomposeObjectiveDeterministically(input.objective);
-
-		const tasks: MissionTask[] = rawTasks.map((t, idx) => ({
+	private buildMissionTask(t: CreateTaskInput, idx: number, now: number): MissionTask {
+		const isDeterministic =
+			t.executionKind === 'deterministic_mechanical' ||
+			Boolean(t.command) ||
+			t.assignmentOverride?.engine === 'deterministic-local';
+		return {
 			id: t.id?.trim() || `task-${idx + 1}`,
 			title: t.title.trim(),
 			description: (t.description || t.title).trim(),
-			role: t.role ?? (t.command ? 'tester' : 'implementer'),
+			role: t.role ?? (isDeterministic ? 'tester' : 'implementer'),
 			complexity: t.complexity ?? 'medium',
 			dependsOn: Array.from(new Set(t.dependsOn ?? [])),
-			requiredCapabilities: t.requiredCapabilities ?? (t.command ? ['deterministic'] : ['code_edit']),
+			requiredCapabilities:
+				t.requiredCapabilities ?? (isDeterministic ? ['deterministic'] : ['code_edit']),
 			writeScopes: t.writeScopes ?? [],
 			command: t.command,
 			sensitiveActions: t.sensitiveActions ?? [],
 			assignmentOverride: t.assignmentOverride,
 			qualificationCriteria: t.qualificationCriteria ?? [],
 			contractOutputs: t.contractOutputs ?? [],
+			executionKind: t.executionKind ?? (isDeterministic ? 'deterministic_mechanical' : 'delegated_agent'),
 			status: 'pending',
 			stage: 'planned',
 			filesModified: [],
@@ -424,8 +737,27 @@ export class MissionOrchestrator {
 			artifacts: [],
 			logs: [],
 			approvedActions: [],
+			grantedApprovals: [],
 			updatedAt: now,
-		}));
+		};
+	}
+
+	createMission(input: CreateMissionInput): MissionRecord {
+		const now = Date.now();
+		const id = `mission-${randomUUID().slice(0, 8)}`;
+		const workspaceRoot = path.resolve(input.workspaceRoot);
+		const snapshot = inspectProjectForPlanning(workspaceRoot);
+		const planningMode: PlanningMode =
+			input.planningMode ??
+			(input.tasks && input.tasks.length > 0 ? 'explicit_tasks' : 'deterministic_workflow');
+		const rawTasks =
+			input.tasks && input.tasks.length > 0
+				? input.tasks
+				: input.workflowPreset
+					? buildDeterministicWorkflow(input.objective, input.workflowPreset, snapshot)
+					: decomposeObjectiveDeterministically(input.objective);
+
+		const tasks: MissionTask[] = rawTasks.map((t, idx) => this.buildMissionTask(t, idx, now));
 
 		// Validate acyclic DAG right at creation time
 		validateAndSortTaskDag(tasks);
@@ -435,11 +767,16 @@ export class MissionOrchestrator {
 			title: (input.title || input.objective.slice(0, 72)).trim(),
 			objective: input.objective.trim(),
 			workspaceRoot,
+			planningMode,
+			orchestratorModel: input.orchestratorModel,
 			status: 'draft',
 			stage: 'planned',
 			policyOverride: input.policyOverride,
+			repoBaseline: snapshotRepoIntegrity(workspaceRoot),
 			tasks,
 			artifacts: [],
+			dagRevisions: [],
+			appliedOperationIds: [],
 			executionModesObserved: [],
 			createdAt: now,
 			updatedAt: now,
@@ -448,6 +785,304 @@ export class MissionOrchestrator {
 		this.opts.store.saveMissionJson(mission.id, JSON.stringify(mission), mission.updatedAt);
 		this.opts.onEvent?.({ type: 'mission_created', mission });
 		return mission;
+	}
+
+	/**
+	 * Intelligent planning entry point: inspects the workspace deterministically, optionally calls the
+	 * user-selected orchestrator LLM (`planningMode: 'llm_assisted'`, read-only) to generate a validated DAG,
+	 * or constructs a deterministic workflow preset without LLM calls.
+	 */
+	async planMissionWithOrchestrator(input: CreateMissionInput): Promise<{
+		mission: MissionRecord;
+		projectSnapshot: ProjectPlanningSnapshot;
+		plannerUsed?: ModelAssignment;
+		fellBackToDeterministic: boolean;
+		plannerNote: string;
+	}> {
+		const workspaceRoot = path.resolve(input.workspaceRoot);
+		const projectSnapshot = inspectProjectForPlanning(workspaceRoot);
+		const requestedMode = input.planningMode ?? 'llm_assisted';
+
+		if (requestedMode !== 'llm_assisted' || (input.tasks && input.tasks.length > 0)) {
+			const mission = this.createMission({
+				...input,
+				planningMode: input.tasks && input.tasks.length > 0 ? 'explicit_tasks' : 'deterministic_workflow',
+			});
+			return {
+				mission,
+				projectSnapshot,
+				fellBackToDeterministic: false,
+				plannerNote: `Planned via ${mission.planningMode}`,
+			};
+		}
+
+		const policy = loadEffectivePolicy({
+			workspaceRoot,
+			homeDir: this.opts.getHomeDir?.(),
+			missionOverride: input.policyOverride,
+		});
+		const enforcer = new PolicyEnforcer(policy);
+		const candidates = resolveAssignmentCandidates({
+			policy,
+			role: 'orchestrator',
+			complexity: 'high',
+			override: input.orchestratorModel,
+			providerQuotaPercent: this.opts.getProviderQuotaPercent?.() ?? {},
+		});
+
+		let selected: ModelAssignment | null = null;
+		for (const cand of candidates) {
+			const adp = this.adapters.get(cand.engine);
+			if (adp && (await adp.detect(policy.engines[cand.engine])).available) {
+				selected = cand;
+				break;
+			}
+		}
+
+		if (!selected) {
+			const mission = this.createMission({
+				...input,
+				planningMode: 'deterministic_workflow',
+			});
+			return {
+				mission,
+				projectSnapshot,
+				fellBackToDeterministic: true,
+				plannerNote: 'No available LLM orchestrator engine detected; fell back to deterministic workflow',
+			};
+		}
+
+		const adapter = this.adapters.get(selected.engine)!;
+		const planningPrompt = enforcer.sanitizeText(
+			[
+				'# ASK Intelligent Mission Planner',
+				`Objective: ${input.objective.trim()}`,
+				`Workspace: ${projectSnapshot.workspaceRoot}`,
+				`Top-level entries: ${projectSnapshot.topLevelEntries.join(', ') || '(empty)'}`,
+				projectSnapshot.workspaces.length > 0
+					? `Monorepo workspaces: ${projectSnapshot.workspaces.join(', ')}`
+					: '',
+				projectSnapshot.submodules.length > 0
+					? `Git submodules (PROTECTED — do not mutate pointers unless explicitly asked): ${projectSnapshot.submodules.join(', ')}`
+					: '',
+				Object.keys(projectSnapshot.scripts).length > 0
+					? `Package scripts: ${Object.keys(projectSnapshot.scripts).join(', ')}`
+					: '',
+				'',
+				'Produce a strict JSON object with shape:',
+				'{"tasks":[{"id":"slug","title":"short title","description":"clear instructions","role":"architect|implementer|tester|reviewer|auditor|integrator","complexity":"low|medium|high","dependsOn":["..."],"writeScopes":["relative/path"],"executionKind":"deterministic_mechanical|delegated_agent","command":"optional shell command for deterministic_mechanical tasks","contractOutputs":["optional-contract-name"]}]}',
+				'Rules: Output ONLY valid JSON (no markdown commentary outside JSON). Use acyclic dependsOn. Prefer parallel independent tasks where safe. Include an independent auditor task at the end. Keep 2..8 tasks.',
+			]
+				.filter(Boolean)
+				.join('\n'),
+		);
+
+		const res = await adapter.execute(
+			{
+				missionId: 'planning',
+				taskId: 'plan-dag',
+				title: 'Plan mission DAG',
+				role: 'orchestrator',
+				prompt: planningPrompt,
+				cwd: workspaceRoot,
+				assignment: selected,
+				timeoutMs: Math.min(policy.budgets.maxTaskDurationMs, 2 * 60 * 1000),
+			},
+			policy,
+			enforcer,
+		);
+
+		if (res.ok) {
+			const rawText = res.summary || res.stdout;
+			const jsonMatch = rawText.match(/\{[\s\S]*\}/);
+			if (jsonMatch) {
+				try {
+					const parsed = JSON.parse(jsonMatch[0]) as { tasks?: CreateTaskInput[] };
+					if (Array.isArray(parsed.tasks) && parsed.tasks.length > 0) {
+						const mission = this.createMission({
+							...input,
+							tasks: parsed.tasks.slice(0, 12),
+							planningMode: 'llm_assisted',
+							orchestratorModel: selected,
+						});
+						return {
+							mission,
+							projectSnapshot,
+							plannerUsed: selected,
+							fellBackToDeterministic: false,
+							plannerNote: `LLM-assisted DAG (${mission.tasks.length} tasks) planned by ${selected.provider}/${selected.engine}:${res.modelObserved || selected.model}`,
+						};
+					}
+				} catch {
+					/* fall through to deterministic fallback */
+				}
+			}
+		}
+
+		const fallback = this.createMission({
+			...input,
+			planningMode: 'deterministic_workflow',
+			orchestratorModel: selected,
+		});
+		return {
+			mission: fallback,
+			projectSnapshot,
+			plannerUsed: selected,
+			fellBackToDeterministic: true,
+			plannerNote: `LLM planner output unusable (${res.error || 'invalid JSON DAG'}); fell back to deterministic workflow`,
+		};
+	}
+
+	/**
+	 * Dynamically revises a mission's DAG mid-execution when new information emerges.
+	 * Strictly refuses altering or deleting `completed`, `running`, or `qualifying` tasks,
+	 * re-validates acyclicity, and persists an immutable revision audit trail.
+	 */
+	reviseMissionDag(missionId: string, revision: MissionDagRevisionInput): {
+		mission: MissionRecord;
+		revision: MissionDagRevision;
+	} {
+		const mission = this.getMission(missionId);
+		if (!mission) {
+			throw new Error(`Mission '${missionId}' not found`);
+		}
+		if (mission.status === 'completed' || mission.status === 'cancelled') {
+			throw new Error(`Cannot revise DAG of ${mission.status} mission '${missionId}'`);
+		}
+		const now = Date.now();
+		const immutable = new Set(['completed', 'running', 'qualifying']);
+		const nextTasks = mission.tasks.map((t) => ({ ...t, dependsOn: [...t.dependsOn], writeScopes: [...t.writeScopes] }));
+
+		const removedIds: string[] = [];
+		for (const remId of revision.removeTaskIds ?? []) {
+			const idx = nextTasks.findIndex((t) => t.id === remId);
+			if (idx < 0) {
+				throw new Error(`Cannot remove unknown task '${remId}'`);
+			}
+			if (immutable.has(nextTasks[idx].status)) {
+				throw new Error(`Cannot remove task '${remId}' in state '${nextTasks[idx].status}'`);
+			}
+			nextTasks.splice(idx, 1);
+			removedIds.push(remId);
+		}
+
+		const updatedIds: string[] = [];
+		for (const upd of revision.updateTasks ?? []) {
+			const target = nextTasks.find((t) => t.id === upd.id);
+			if (!target) {
+				throw new Error(`Cannot update unknown task '${upd.id}'`);
+			}
+			if (immutable.has(target.status)) {
+				throw new Error(`Cannot modify task '${upd.id}' in state '${target.status}'`);
+			}
+			if (upd.title !== undefined) {
+				target.title = upd.title.trim();
+			}
+			if (upd.description !== undefined) {
+				target.description = upd.description.trim();
+			}
+			if (upd.dependsOn !== undefined) {
+				target.dependsOn = Array.from(new Set(upd.dependsOn));
+			}
+			if (upd.writeScopes !== undefined) {
+				target.writeScopes = [...upd.writeScopes];
+			}
+			if (upd.assignmentOverride !== undefined) {
+				target.assignmentOverride = { ...(target.assignmentOverride ?? {}), ...upd.assignmentOverride };
+				target.assigned = undefined;
+			}
+			if (upd.qualificationCriteria !== undefined) {
+				target.qualificationCriteria = upd.qualificationCriteria;
+			}
+			target.logs.push(`[dag-revision] Updated (${revision.reason})`);
+			target.updatedAt = now;
+			updatedIds.push(target.id);
+		}
+
+		const addedIds: string[] = [];
+		for (const addInput of revision.addTasks ?? []) {
+			const built = this.buildMissionTask(addInput, nextTasks.length, now);
+			if (nextTasks.some((t) => t.id === built.id)) {
+				throw new Error(`Duplicate task id '${built.id}' in DAG revision`);
+			}
+			built.logs.push(`[dag-revision] Added mid-mission (${revision.reason})`);
+			nextTasks.push(built);
+			addedIds.push(built.id);
+		}
+
+		// Re-validate full DAG acyclicity and dependency integrity before committing revision
+		validateAndSortTaskDag(nextTasks);
+
+		const revRecord: MissionDagRevision = {
+			id: `rev-${randomUUID().slice(0, 8)}`,
+			reason: revision.reason || 'Dynamic DAG revision',
+			addedTasks: addedIds,
+			updatedTasks: updatedIds,
+			removedTasks: removedIds,
+			revisedAt: now,
+		};
+
+		mission.tasks = nextTasks;
+		mission.dagRevisions = [...(mission.dagRevisions ?? []), revRecord];
+		this.persistMission(mission);
+		return { mission, revision: revRecord };
+	}
+
+	/**
+	 * Idempotent external task result ingestion: guarantees duplicate deliveries of the same
+	 * `operationId` or deliveries for already-completed tasks never double-apply side effects.
+	 */
+	applyExternalTaskResult(
+		missionId: string,
+		taskId: string,
+		input: {
+			operationId: string;
+			ok: boolean;
+			summary: string;
+			filesModified?: string[];
+			error?: string;
+		},
+	): { applied: boolean; duplicate: boolean; task: MissionTask } {
+		const mission = this.getMission(missionId);
+		if (!mission) {
+			throw new Error(`Mission '${missionId}' not found`);
+		}
+		const task = mission.tasks.find((t) => t.id === taskId);
+		if (!task) {
+			throw new Error(`Task '${taskId}' not found in mission '${missionId}'`);
+		}
+		const opKey = `${taskId}:${input.operationId.trim()}`;
+		const appliedSet = new Set(mission.appliedOperationIds ?? []);
+		if (appliedSet.has(opKey) || task.status === 'completed') {
+			return { applied: false, duplicate: true, task };
+		}
+
+		const now = Date.now();
+		mission.appliedOperationIds = [...appliedSet, opKey];
+		task.filesModified = input.filesModified ?? task.filesModified;
+		if (input.ok) {
+			task.status = 'completed';
+			task.stage = task.stage === 'planned' ? 'implemented' : task.stage;
+			task.completedAt = now;
+			task.lastError = undefined;
+			task.artifacts.push({
+				id: `art-${randomUUID().slice(0, 8)}`,
+				name: `${task.id}-external-result`,
+				kind: 'handoff',
+				content: redactSecrets(input.summary).slice(0, 8000),
+				files: task.filesModified,
+				producedByTaskId: task.id,
+				createdAt: now,
+			});
+		} else {
+			task.status = 'failed';
+			task.lastError = redactSecrets(input.error || input.summary);
+		}
+		task.logs.push(`[result:${input.operationId}] ok=${input.ok}`);
+		task.updatedAt = now;
+		this.persistMission(mission);
+		this.opts.onEvent?.({ type: 'task_updated', missionId, task });
+		return { applied: true, duplicate: false, task };
 	}
 
 	getMission(missionId: string): MissionRecord | null {
@@ -475,7 +1110,52 @@ export class MissionOrchestrator {
 			.filter((m): m is MissionRecord => m !== null);
 	}
 
-	listApprovals(status?: 'pending' | 'approved' | 'rejected', limit = 100): MissionApprovalRequest[] {
+	/** Expires any pending approvals whose TTL (`expiresAt`) has elapsed and updates their blocked tasks. */
+	expireStaleApprovals(now = Date.now()): number {
+		let expiredCount = 0;
+		const pending = this.opts.store
+			.listMissionApprovalJsons('pending', 200)
+			.map((raw) => {
+				try {
+					return JSON.parse(raw) as MissionApprovalRequest;
+				} catch {
+					return null;
+				}
+			})
+			.filter((a): a is MissionApprovalRequest => a !== null);
+
+		for (const ap of pending) {
+			if (ap.expiresAt && now > ap.expiresAt) {
+				ap.status = 'expired';
+				ap.decidedAt = now;
+				ap.decisionNote = 'Expired automatically after approval TTL elapsed';
+				this.persistApproval(ap);
+				expiredCount++;
+				const mission = this.getMission(ap.missionId);
+				if (mission && ap.taskId) {
+					const task = mission.tasks.find((t) => t.id === ap.taskId);
+					if (task && task.pendingApprovalId === ap.id) {
+						task.pendingApprovalId = undefined;
+						task.status = 'failed';
+						task.lastError = `Approval '${ap.id}' expired after TTL`;
+						task.logs.push(`[approval] Expired (${ap.id})`);
+						task.updatedAt = now;
+						if (mission.status === 'waiting_approval') {
+							mission.status = 'paused';
+						}
+						this.persistMission(mission);
+					}
+				}
+			}
+		}
+		return expiredCount;
+	}
+
+	listApprovals(
+		status?: 'pending' | 'approved' | 'rejected' | 'expired',
+		limit = 100,
+	): MissionApprovalRequest[] {
+		this.expireStaleApprovals();
 		return this.opts.store
 			.listMissionApprovalJsons(status, limit)
 			.map((raw) => {
@@ -522,7 +1202,7 @@ export class MissionOrchestrator {
 		return task;
 	}
 
-	/** Resolves a human approval/arbitration request and optionally resumes the blocked mission. */
+	/** Resolves a human approval/arbitration request (enforcing TTL expiration & scope binding) and optionally resumes the blocked mission. */
 	async decideApproval(
 		approvalId: string,
 		decision: 'approved' | 'rejected',
@@ -537,9 +1217,17 @@ export class MissionOrchestrator {
 		if (approval.status !== 'pending') {
 			throw new Error(`Approval '${approvalId}' was already ${approval.status}`);
 		}
+		const now = Date.now();
+		if (approval.expiresAt && now > approval.expiresAt) {
+			approval.status = 'expired';
+			approval.decidedAt = now;
+			approval.decisionNote = 'Expired before human decision';
+			this.persistApproval(approval);
+			throw new Error(`Approval '${approvalId}' expired at ${new Date(approval.expiresAt).toISOString()}`);
+		}
 		approval.status = decision;
 		approval.decisionNote = note;
-		approval.decidedAt = Date.now();
+		approval.decidedAt = now;
 		this.persistApproval(approval);
 		this.opts.onEvent?.({ type: 'approval_decided', approval });
 
@@ -549,18 +1237,44 @@ export class MissionOrchestrator {
 			if (task) {
 				task.pendingApprovalId = undefined;
 				if (decision === 'approved') {
-					if (approval.kind !== 'arbitration' && !task.approvedActions.includes(approval.kind)) {
-						task.approvedActions.push(approval.kind);
+					if (approval.kind !== 'arbitration') {
+						const pol = this.getPolicy(mission);
+						const ttlMs = Math.max(10, pol.security.approvalTtlMs ?? 30 * 60 * 1000);
+						const scopeHash =
+							approval.scopeHash ||
+							computeApprovalScopeHash({
+								missionId: mission.id,
+								taskId: task.id,
+								kind: approval.kind,
+								command: task.command,
+							});
+						task.grantedApprovals = [
+							...(task.grantedApprovals ?? []),
+							{
+								approvalId: approval.id,
+								kind: approval.kind,
+								scopeHash,
+								grantedAt: now,
+								expiresAt: now + ttlMs,
+							},
+						];
+						if (!task.approvedActions.includes(approval.kind)) {
+							task.approvedActions.push(approval.kind);
+						}
 					}
 					task.status = 'ready';
 					task.lastError = undefined;
-					task.logs.push(`[approval] Approved (${approval.kind})${note ? `: ${note}` : ''}`);
+					// If resuming after external worktree drift arbitration, refresh expected worktree snapshot
+					if (task.worktreePath && fs.existsSync(task.worktreePath)) {
+						task.lastWorktreeState = snapshotWorktreeState(task.worktreePath);
+					}
+					task.logs.push(`[approval] Approved (${approval.kind}, single-use scoped)${note ? `: ${note}` : ''}`);
 				} else {
 					task.status = 'cancelled';
 					task.lastError = `Rejected by human arbitration${note ? `: ${note}` : ''}`;
 					task.logs.push(`[approval] Rejected (${approval.kind})${note ? `: ${note}` : ''}`);
 				}
-				task.updatedAt = Date.now();
+				task.updatedAt = now;
 			}
 			const hasOtherPending = mission.tasks.some((t) => t.status === 'waiting_approval');
 			if (!hasOtherPending && mission.status === 'waiting_approval') {
@@ -589,6 +1303,10 @@ export class MissionOrchestrator {
 		for (const t of mission.tasks) {
 			if (t.status === 'running' || t.status === 'qualifying') {
 				t.status = 'ready';
+				t.activePid = undefined;
+				if (t.worktreePath && fs.existsSync(t.worktreePath)) {
+					t.lastWorktreeState = snapshotWorktreeState(t.worktreePath);
+				}
 				t.lastError = 'Paused by user; ready to resume';
 				t.updatedAt = Date.now();
 			}
@@ -867,18 +1585,65 @@ export class MissionOrchestrator {
 		signal: AbortSignal,
 	): Promise<void> {
 		const agentId = `ask:${mission.id}:${task.id}`;
-		const approvedSet = new Set<SensitiveActionKind>(task.approvedActions);
+		const now = Date.now();
+		this.expireStaleApprovals(now);
 
-		// 1. Runtime Policy & Human Approval Gate (enforced in code, never prompt-only!)
-		const sensitiveChecks: Array<{ action: SensitiveActionKind; reason: string }> = [];
+		// Build active approved set strictly from non-expired, unconsumed, scope-matched grants
+		const grants = task.grantedApprovals ?? [];
+		const activeApprovedSet = new Set<SensitiveActionKind>();
+		const matchedGrantsToConsume: GrantedApprovalRecord[] = [];
+		const findActiveGrant = (act: SensitiveActionKind): GrantedApprovalRecord | undefined => {
+			const expectedScope = computeApprovalScopeHash({
+				missionId: mission.id,
+				taskId: task.id,
+				kind: act,
+				command: task.command,
+			});
+			return grants.find(
+				(g) =>
+					g.kind === act &&
+					g.scopeHash === expectedScope &&
+					!g.consumedAt &&
+					now <= g.expiresAt,
+			);
+		};
+
+		// 1. Runtime Policy & Human Approval Gate (enforced in code, scoped, expiring, single-use!)
+		const sensitiveChecks: Array<{ action: SensitiveActionKind; reason: string; scopeHash: string }> = [];
 		for (const act of task.sensitiveActions) {
-			const evalRes = enforcer.evaluateAction(act, approvedSet);
+			const grant = findActiveGrant(act);
+			if (grant) {
+				activeApprovedSet.add(act);
+				matchedGrantsToConsume.push(grant);
+				continue;
+			}
+			const evalRes = enforcer.evaluateAction(act, activeApprovedSet);
 			if (!evalRes.allowed) {
-				sensitiveChecks.push({ action: act, reason: evalRes.reason });
+				sensitiveChecks.push({
+					action: act,
+					reason: evalRes.reason,
+					scopeHash: computeApprovalScopeHash({
+						missionId: mission.id,
+						taskId: task.id,
+						kind: act,
+						command: task.command,
+					}),
+				});
 			}
 		}
 		if (task.command) {
-			const cmdEval = enforcer.evaluateShellCommand(task.command, approvedSet);
+			// Check if any action required by the command has a matching active grant
+			const probeEval = enforcer.evaluateShellCommand(task.command, new Set(), { cwd: mission.workspaceRoot });
+			if (!probeEval.allowed && probeEval.requiresApproval && probeEval.matchedAction) {
+				const grant = findActiveGrant(probeEval.matchedAction);
+				if (grant) {
+					activeApprovedSet.add(probeEval.matchedAction);
+					matchedGrantsToConsume.push(grant);
+				}
+			}
+			const cmdEval = enforcer.evaluateShellCommand(task.command, activeApprovedSet, {
+				cwd: mission.workspaceRoot,
+			});
 			if (!cmdEval.allowed) {
 				if (!cmdEval.requiresApproval) {
 					task.status = 'failed';
@@ -888,15 +1653,23 @@ export class MissionOrchestrator {
 					this.persistMission(mission);
 					return;
 				}
+				const act = cmdEval.matchedAction ?? 'custom_gate';
 				sensitiveChecks.push({
-					action: cmdEval.matchedAction ?? 'custom_gate',
+					action: act,
 					reason: cmdEval.reason,
+					scopeHash: computeApprovalScopeHash({
+						missionId: mission.id,
+						taskId: task.id,
+						kind: act,
+						command: task.command,
+					}),
 				});
 			}
 		}
 
 		if (sensitiveChecks.length > 0) {
 			const gate = sensitiveChecks[0];
+			const ttlMs = Math.max(10, policy.security.approvalTtlMs ?? 30 * 60 * 1000);
 			const approval: MissionApprovalRequest = {
 				id: `appr-${randomUUID().slice(0, 8)}`,
 				missionId: mission.id,
@@ -908,18 +1681,45 @@ export class MissionOrchestrator {
 				contextSummary: enforcer.sanitizeText(
 					`Mission: ${mission.title}\nTask: ${task.description}${task.command ? `\nCommand: ${task.command}` : ''}`,
 				),
+				scopeHash: gate.scopeHash,
+				expiresAt: now + ttlMs,
 				status: 'pending',
-				createdAt: Date.now(),
+				createdAt: now,
 			};
 			this.persistApproval(approval);
 			task.status = 'waiting_approval';
 			task.pendingApprovalId = approval.id;
-			task.logs.push(`[approval] Paused awaiting human approval (${approval.id}): ${gate.reason}`);
+			task.logs.push(`[approval] Paused awaiting human approval (${approval.id}, expires in ${Math.round(ttlMs / 60000)}m): ${gate.reason}`);
 			task.updatedAt = Date.now();
 			this.opts.agents.requestApproval(agentId, approval.prompt);
 			this.opts.onEvent?.({ type: 'approval_requested', approval });
 			this.persistMission(mission);
 			return;
+		}
+
+		// Consume single-use scoped approvals immediately before executing the gated task
+		if (matchedGrantsToConsume.length > 0) {
+			for (const g of matchedGrantsToConsume) {
+				g.consumedAt = now;
+				const storedRaw = this.opts.store.getMissionApprovalJson(g.approvalId);
+				if (storedRaw) {
+					try {
+						const storedAp = JSON.parse(storedRaw) as MissionApprovalRequest;
+						storedAp.consumedAt = now;
+						this.persistApproval(storedAp);
+					} catch {
+						/* ignore */
+					}
+				}
+			}
+			task.approvedActions = Array.from(
+				new Set(
+					(task.grantedApprovals ?? [])
+						.filter((g) => !g.consumedAt && now <= g.expiresAt)
+						.map((g) => g.kind),
+				),
+			);
+			task.logs.push(`[approval] Consumed ${matchedGrantsToConsume.length} single-use scoped approval(s)`);
 		}
 
 		// 2. Prepare isolated workspace (Git worktree / branch / write-scope locks)
@@ -946,6 +1746,21 @@ export class MissionOrchestrator {
 			task.updatedAt = Date.now();
 			this.persistMission(mission);
 			return;
+		}
+
+		// Detect external modification to an existing task worktree before resuming
+		if (task.lastWorktreeState && !wsCtx.createdWorktree) {
+			const drift = detectExternalWorktreeDrift(wsCtx.workingDir, task.lastWorktreeState);
+			if (drift.drifted) {
+				this.isolation.releaseTaskLocks(wsCtx, agentId);
+				this.escalateTaskToHuman(
+					mission,
+					task,
+					agentId,
+					`External worktree drift detected before resuming '${task.id}': ${drift.reason}`,
+				);
+				return;
+			}
 		}
 
 		task.branchName = wsCtx.branchName;
@@ -1048,8 +1863,13 @@ export class MissionOrchestrator {
 						command: task.command,
 						resumeSessionId: lastSessionId,
 						writeScopes: task.writeScopes,
+						approvedActions: Array.from(activeApprovedSet),
 						timeoutMs: policy.budgets.maxTaskDurationMs,
 						signal,
+						onSpawn: (pid) => {
+							task.activePid = pid;
+							this.persistMission(mission);
+						},
 						onLog: (chunk) => {
 							const clean = redactSecrets(chunk).trim();
 							if (clean) {
@@ -1063,6 +1883,7 @@ export class MissionOrchestrator {
 					policy,
 					enforcer,
 				);
+				task.activePid = undefined;
 
 				if (!mission.executionModesObserved.includes(execRes.executionMode)) {
 					mission.executionModesObserved.push(execRes.executionMode);
@@ -1074,10 +1895,32 @@ export class MissionOrchestrator {
 				const filesModified = this.isolation.listModifiedFiles(wsCtx.workingDir, wsCtx.baseBranch);
 				task.filesModified = filesModified;
 
-				// Enforce reserved write scopes post-execution
+				// Post-execution detection (quarantine BEFORE commit/integration — NOT claimed as pre-execution prevention):
+				// 1. Symlink escape outside worktree
+				const symlinkEscapes = detectSymlinkEscapes(wsCtx.workingDir, filesModified);
+				// 2. Unauthorized Git submodule pointer mutations
+				const subViolations = mission.repoBaseline
+					? detectSubmoduleViolations(wsCtx.workingDir, mission.repoBaseline.submodules, task.writeScopes)
+					: [];
+				// 3. User branch / working tree tampering check (for isolated worktrees)
+				const userRepoCheck =
+					wsCtx.strategy === 'worktree' && mission.repoBaseline
+						? verifyUserRepoUntouched(mission.workspaceRoot, mission.repoBaseline)
+						: { ok: true, violations: [] };
+				// 4. Reserved write scopes check
 				const scopeCheck = enforcer.verifyWriteScopes(filesModified, task.writeScopes);
-				if (!scopeCheck.ok) {
-					const violationMsg = `Write scope violation: task '${task.id}' modified files outside reserved scopes: ${scopeCheck.violations.join(', ')}`;
+
+				const postExecViolations: string[] = [
+					...symlinkEscapes.map((e) => `Symlink escape detected outside worktree: ${e}`),
+					...subViolations,
+					...userRepoCheck.violations.map((v) => `User repository integrity violation: ${v}`),
+					...(scopeCheck.ok
+						? []
+						: [`Write scope violation: task '${task.id}' modified files outside reserved scopes: ${scopeCheck.violations.join(', ')}`]),
+				];
+
+				if (postExecViolations.length > 0) {
+					const violationMsg = postExecViolations.join('; ');
 					task.attempts.push({
 						attemptNumber: task.attempts.length + 1,
 						startedAt: execStarted,
@@ -1090,6 +1933,7 @@ export class MissionOrchestrator {
 						error: violationMsg,
 						filesModified,
 					});
+					task.lastWorktreeState = snapshotWorktreeState(wsCtx.workingDir);
 					this.escalateTaskToHuman(mission, task, agentId, violationMsg);
 					return;
 				}
@@ -1254,6 +2098,7 @@ export class MissionOrchestrator {
 				task.lastError = undefined;
 				task.completedAt = Date.now();
 				task.updatedAt = Date.now();
+				task.lastWorktreeState = snapshotWorktreeState(wsCtx.workingDir);
 				this.opts.agents.completeAgent(agentId, `${task.title} (${task.stage})`, true);
 				this.opts.peers.markUnavailable(agentId);
 				this.persistMission(mission);
@@ -1375,10 +2220,14 @@ export class MissionOrchestrator {
 			contextSummary: redactSecrets(
 				`Attempts: ${task.attempts.length}\nLast error: ${task.lastError || reason}`,
 			),
+			expiresAt: Date.now() + Math.max(10, this.getPolicy(mission).security.approvalTtlMs ?? 30 * 60 * 1000),
 			status: 'pending',
 			createdAt: Date.now(),
 		};
 		this.persistApproval(approval);
+		if (task.worktreePath && fs.existsSync(task.worktreePath)) {
+			task.lastWorktreeState = snapshotWorktreeState(task.worktreePath);
+		}
 		task.status = 'waiting_approval';
 		task.pendingApprovalId = approval.id;
 		task.lastError = reason;

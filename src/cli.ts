@@ -18,6 +18,7 @@ import {
 } from './core/integrationManager';
 import {
 	checkInstallationCompatibility,
+	checkLatestGitHubRelease,
 	installOrUpdateAsk,
 	loadKitCatalog,
 	syncKitProfile,
@@ -53,6 +54,7 @@ const BOOLEAN_FLAGS = new Set([
 	'auto-resume',
 	'start',
 	'wait',
+	'check',
 ]);
 
 function parseFlags(args: string[]): { positional: string[]; flags: Record<string, string | boolean> } {
@@ -861,6 +863,38 @@ export async function runCli(argv: string[], opts: { stdinText?: string } = {}):
 				}
 				return 0;
 			}
+			if (sub === 'plan') {
+				const objective = typeof flags.objective === 'string' ? flags.objective : positional.slice(2).join(' ').trim();
+				if (!objective) {
+					console.error('Usage: ask mission plan --objective "..." [--mode llm_assisted|deterministic_workflow] [--preset implement_and_audit|contract_fanout|test_and_fix] [--engine <e>] [--model <m>] [--effort <lvl>] [--start]');
+					return 1;
+				}
+				const planned = await core.orchestrator.planMissionWithOrchestrator({
+					title: typeof flags.title === 'string' ? flags.title : undefined,
+					objective,
+					workspaceRoot: core.getConfig().workspaceRoot,
+					planningMode: typeof flags.mode === 'string' ? (flags.mode as never) : 'llm_assisted',
+					workflowPreset: typeof flags.preset === 'string' ? (flags.preset as never) : undefined,
+					orchestratorModel:
+						flags.engine || flags.provider || flags.model || flags.effort
+							? {
+									provider: typeof flags.provider === 'string' ? (flags.provider as never) : undefined,
+									engine: typeof flags.engine === 'string' ? (flags.engine as never) : undefined,
+									model: typeof flags.model === 'string' ? flags.model : undefined,
+									effort: typeof flags.effort === 'string' ? (flags.effort as never) : undefined,
+								}
+							: undefined,
+				});
+				const finalMission = flags.start
+					? await core.orchestrator.runMission(planned.mission.id)
+					: planned.mission;
+				console.log(
+					asJson
+						? JSON.stringify({ ...planned, mission: finalMission }, null, 2)
+						: `Planned ${finalMission.id} [${finalMission.planningMode}] (${finalMission.tasks.length} tasks) — ${planned.plannerNote}`,
+				);
+				return finalMission.status === 'failed' ? 1 : 0;
+			}
 			if (sub === 'create') {
 				let specObj: Record<string, unknown> = {};
 				if (typeof flags.spec === 'string' && fs.existsSync(flags.spec)) {
@@ -939,6 +973,26 @@ export async function runCli(argv: string[], opts: { stdinText?: string } = {}):
 				const integration = await core.orchestrator.consolidateMission(m);
 				console.log(asJson ? JSON.stringify(integration, null, 2) : `Consolidated ${m.id}: ok=${integration.ok} branch=${integration.integrationBranch ?? 'shared'}`);
 				return integration.ok ? 0 : 1;
+			}
+			if (sub === 'revise') {
+				const specFile = typeof flags.spec === 'string' ? flags.spec : '';
+				if (!specFile || !fs.existsSync(specFile)) {
+					console.error('Usage: ask mission revise <missionId> --spec <revision.json> [--reason "..."]');
+					return 1;
+				}
+				const revSpec = JSON.parse(fs.readFileSync(specFile, 'utf-8')) as Record<string, unknown>;
+				const revRes = core.orchestrator.reviseMissionDag(id, {
+					reason: typeof flags.reason === 'string' ? flags.reason : String(revSpec.reason || 'CLI DAG revision'),
+					addTasks: Array.isArray(revSpec.addTasks) ? (revSpec.addTasks as never) : undefined,
+					updateTasks: Array.isArray(revSpec.updateTasks) ? (revSpec.updateTasks as never) : undefined,
+					removeTaskIds: Array.isArray(revSpec.removeTaskIds) ? revSpec.removeTaskIds.map(String) : undefined,
+				});
+				console.log(
+					asJson
+						? JSON.stringify(revRes, null, 2)
+						: `Revised ${id} (${revRes.revision.id}): +${revRes.revision.addedTasks.length} ~${revRes.revision.updatedTasks.length} -${revRes.revision.removedTasks.length}`,
+				);
+				return 0;
 			}
 			if (sub === 'reassign') {
 				const taskId = positional[3];
@@ -1088,6 +1142,19 @@ export async function runCli(argv: string[], opts: { stdinText?: string } = {}):
 		}
 
 		if (cmd === 'install' || cmd === 'update') {
+			if (cmd === 'update' && flags.check) {
+				const rel = await checkLatestGitHubRelease(core.version);
+				console.log(
+					asJson
+						? JSON.stringify(rel, null, 2)
+						: rel.error
+							? `Update check failed: ${rel.error}`
+							: rel.updateAvailable
+								? `Update available: v${rel.currentVersion} -> v${rel.latestVersion} (${rel.vsixDownloadUrl || rel.releaseUrl})`
+								: `ASK v${rel.currentVersion} is up to date (latest: v${rel.latestVersion ?? rel.currentVersion})`,
+				);
+				return rel.error ? 1 : 0;
+			}
 			const compat = checkInstallationCompatibility({ currentVersion: core.version });
 			if (!compat.compatible) {
 				console.error(`Incompatible environment: ${compat.issues.join('; ')}`);

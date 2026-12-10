@@ -1,4 +1,4 @@
-# ASK — Agent Supervision Kernel (`v4.0.0`)
+# ASK — Agent Supervision Kernel (`v4.0.1`)
 
 **ASK (Agent Supervision Kernel, historically COCRUTV)** is a local-first supervision, coordination, and multi-provider orchestration kernel for AI coding agents (**Claude Code**, **OpenAI Codex CLI**, **Gemini / Neon CLI**, **OpenCode CLI**, and **deterministic zero-LLM runners**).
 
@@ -78,10 +78,10 @@ Each quota window carries an explicit confidence level:
 - Any official agent CLIs you wish to orchestrate (`claude`, `codex`, `gemini`, `opencode`).
 
 ### Option A — Install VS Code Extension from GitHub Release (Recommended)
-1. Download `claude-opencode-usage-tracker-4.0.0.vsix` from the [GitHub Releases](https://github.com/AnnonyWOLFRODA/COCRUTV/releases) page.
+1. Download `claude-opencode-usage-tracker-4.0.1.vsix` from the [GitHub Releases](https://github.com/AnnonyWOLFRODA/COCRUTV/releases) page (or check for updates via `ask update --check`).
 2. Install it in VS Code:
    ```bash
-   code --install-extension claude-opencode-usage-tracker-4.0.0.vsix --force
+   code --install-extension claude-opencode-usage-tracker-4.0.1.vsix --force
    ```
 3. Open **ASK — Agent Supervision Kernel** from the status bar or Command Palette (`ASK: Open Agent Supervision Kernel`), then click **Settings → Install / Update Stable CLI & MCP Launchers** (or run the scripts below).
 
@@ -139,13 +139,16 @@ ask doctor
 ## Quick CLI & MCP Reference
 
 ```bash
-# Diagnostics & background daemon
+# Diagnostics, updates & background daemon
 ask doctor
+ask update --check
 ask daemon start --background
 ask daemon status
 
-# Missions & human arbitrations
+# Intelligent planning, missions, dynamic DAG revision & human arbitrations
+ask mission plan --objective "Evolve API v2 contract, update consumers in parallel, test and audit" --mode llm_assisted --engine claude-code
 ask mission create --objective "Implement module A; implement module B; run independent audit" --start
+ask mission revise <missionId> --reason "Add migration task" --add-task '{"id":"migrate","title":"Run migration","dependsOn":["task-1"]}'
 ask mission list
 ask mission status <missionId>
 ask mission pause <missionId>

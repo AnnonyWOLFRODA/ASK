@@ -1,5 +1,24 @@
 # Changelog
 
+## 4.0.1
+
+### Security Boundary Hardening, Intelligent Planning & Qualification Fixes
+
+- **Daemon HTTP privilege boundary (`daemon.ts`, `extension.ts`).** Every running daemon writes a per-process 32-byte `0o600` admin token (`~/.cocrutv/daemon-admin.token`, never inherited by child agent processes) and enforces `X-ASK-Admin-Token` / `Bearer` authentication on privileged human endpoints (`/api/v1/approvals/:id/decide`, `/api/v1/policy`, `/api/v1/kit/sync`, `/api/v1/missions/:id/revise`, `/api/v1/locks/release-all`, forced lock releases, agent approvals) even on default loopback. Explicitly rejects `X-ASK-Actor: peer|agent` with `403 Forbidden`, restricts `?token=` query auth strictly to SSE `/api/v1/events`, and exposes honest per-adapter security profiles at `GET /api/v1/security/profiles`.
+- **Provider CLI execution hardening (`providerAdapters.ts`, `policyConfig.ts`).**
+  - `ClaudeCodeAdapter`: enforces `--restricted --permission-prompts none` for read-only/auditor/reviewer/orchestrator roles and `--permission-mode acceptEdits --permission-prompts none` + default `--disallowedTools` blocking destructive Git & push operations for writable roles.
+  - `CodexCliAdapter`: passes `-s read-only` / `-s workspace-write`, `-c approval_policy="never"` for non-interactive `codex exec`, and `-c sandbox_workspace_write.network_access=false` unless `external_network_write` is approved; parses JSON `error` / `turn.failed` events so real OpenAI quota exhaustion triggers automatic provider failover.
+  - All adapters inject `GIT_CONFIG_COUNT` + `url.ask-push-blocked://.pushInsteadOf` blocking remote `git push` (including from indirect child scripts) unless `git_push` human approval is active.
+  - `PolicyEnforcer.evaluateShellCommand()` blocks indirect wrapper bypasses (`bash -c`, `sh -c`, `pwsh -c`, `node -e`, `python -c`), cross-repo/branch/submodule Git commands, credential path reads, and `../../` traversal.
+- **Scoped, expiring, single-use approvals (`orchestrator.ts`).** Approvals now carry a SHA-256 `scopeHash`, configurable `approvalTtlMs` expiration (default 30m), automatic expiry of stale requests, and single-use consumption (`consumedAt`) upon execution.
+- **Intelligent LLM-assisted planning & dynamic mid-mission DAG revision (`orchestrator.ts`, `cli.ts`, `daemon.ts`).** Adds deterministic project inspection (`inspectProjectForPlanning`), predefined deterministic workflow presets (`standard_feature`, `contract_fanout`, `audit_only`), user-selectable orchestrator LLM planning (`planningMode: 'llm_assisted'` via `ask mission plan` / `POST /api/v1/missions/plan`) with automatic fallback, explicit `deterministic_mechanical` vs `delegated_agent` task execution kinds, and safe mid-mission DAG revision (`ask mission revise` / `POST /api/v1/missions/:id/revise`) refusing mutation of `completed`/`running`/`qualifying` tasks.
+- **Worktree integrity, symlink/submodule guards & crash reconciliation (`workspaceIsolation.ts`, `orchestrator.ts`).**
+  - Fixed critical v4.0.0 bug where `runGitSafe()` trimmed leading whitespace from `git status --porcelain`, truncating the first character of modified tracked file paths.
+  - Added pre-commit quarantine checks for recursive symlink/Windows-junction escapes (`detectSymlinkEscapes`), unauthorized Git submodule pointer mutations without false positives on uninitialized worktree submodules (`detectSubmoduleViolations`), and user branch/WIP integrity (`verifyUserRepoUntouched`).
+  - Added external worktree drift detection before resuming paused/failed tasks, idempotent branch merging, idempotent external result ingestion (`operationId`), and OS PID reconciliation + orphan lock cleanup on startup recovery.
+  - Fixed VS Code mission launch (`POST /api/v1/missions` honoring both `start` and `autoStart`).
+- **AgentKit pack & update improvements (`kitManager.ts`, `cli.ts`).** Fixed parent-directory symlink escape check in `validateSafeTargetPath()`, normalized external `agentkit.json` `profiles` arrays (`string[]` and `{ skills: string[] }`), pruned empty managed subdirectories & `.ask-kit-state.json` on `--clean`, and added live GitHub Releases update detection (`ask update --check` / `GET /api/v1/updates/check`).
+
 ## 4.0.0
 
 ### ASK × AgentKit Convergence & Multi-Provider Orchestration
