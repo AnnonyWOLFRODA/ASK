@@ -1,6 +1,10 @@
-import { readConfig, windowPreference, type AggregateMode, type ColorSource } from './config';
+import { loadCoreConfig, windowPreference, type AggregateMode, type ColorSource, type CoreConfig } from './core/config';
+import type { QuotaPredictor } from './core/predictor';
+import type { StateStore } from './core/stateStore';
 import { ClaudeProvider } from './providers/claude';
 import { CodexProvider } from './providers/codex';
+import { CopilotProvider } from './providers/copilot';
+import { DirectApisProvider } from './providers/directApis';
 import { RoutaticProvider } from './providers/routatic';
 import { selectWindow, type ProviderId, type ProviderSnapshot, type UsageProvider } from './providers/types';
 
@@ -36,22 +40,42 @@ export interface CombinedState {
 
 const DETECT_TTL_MS = 30000;
 
+export interface ProviderRegistryOptions {
+	getConfig?: () => CoreConfig;
+	copilotTokenResolver?: () => Promise<string | null> | string | null;
+	predictor?: QuotaPredictor;
+	store?: StateStore;
+}
+
 export class ProviderRegistry {
 	private readonly providers: UsageProvider[];
 	readonly routatic: RoutaticProvider;
+	private readonly getConfig: () => CoreConfig;
+	private readonly predictor?: QuotaPredictor;
 	private detectCache = new Map<ProviderId, { at: number; detected: boolean; reason?: string }>();
 	private snapshots = new Map<ProviderId, ProviderSnapshot>();
 	private errors = new Map<ProviderId, string>();
 
-	constructor(extensionVersion: string) {
+	constructor(extensionVersion: string, options: ProviderRegistryOptions | (() => Promise<string | null> | string | null) = {}) {
+		const opts: ProviderRegistryOptions =
+			typeof options === 'function' ? { copilotTokenResolver: options } : options;
+		this.getConfig = opts.getConfig ?? (() => loadCoreConfig());
+		this.predictor = opts.predictor;
+
 		this.routatic = new RoutaticProvider(
-			() => readConfig().routaticDbPath,
-			() => readConfig().routaticLimits,
+			() => this.getConfig().routaticDbPath,
+			() => this.getConfig().routaticLimits,
 		);
 		this.providers = [
 			new ClaudeProvider(),
-			new CodexProvider(() => readConfig().codexPath, extensionVersion),
+			new CodexProvider(() => this.getConfig().codexPath, extensionVersion),
+			new CopilotProvider(() => this.getConfig().copilotToken, opts.copilotTokenResolver),
 			this.routatic,
+			new DirectApisProvider(
+				() => this.getConfig().directApiKeys,
+				() => this.getConfig().directApiBudgetUsd,
+				opts.store,
+			),
 		];
 	}
 
@@ -83,7 +107,7 @@ export class ProviderRegistry {
 	 * @returns true when at least one provider errored.
 	 */
 	async refresh(): Promise<boolean> {
-		const cfg = readConfig();
+		const cfg = this.getConfig();
 		let anyError = false;
 
 		await Promise.all(
@@ -96,7 +120,15 @@ export class ProviderRegistry {
 					return;
 				}
 				try {
-					this.snapshots.set(provider.id, await provider.fetch());
+					let snapshot = await provider.fetch();
+					if (this.predictor) {
+						snapshot = this.predictor.recordAndPredict(
+							snapshot,
+							cfg.warningThreshold,
+							cfg.errorThreshold,
+						).snapshot;
+					}
+					this.snapshots.set(provider.id, snapshot);
 					this.errors.delete(provider.id);
 				} catch (err) {
 					anyError = true;
@@ -111,7 +143,7 @@ export class ProviderRegistry {
 	}
 
 	states(): ProviderState[] {
-		const cfg = readConfig();
+		const cfg = this.getConfig();
 		return this.providers.map((provider) => {
 			const detection = this.detectCache.get(provider.id);
 			const detected = detection?.detected ?? false;
@@ -132,6 +164,9 @@ export class ProviderRegistry {
 	restoreSnapshot(id: ProviderId, snapshot: ProviderSnapshot | null, error: string | null): void {
 		if (snapshot) {
 			this.snapshots.set(id, snapshot);
+			if (!this.detectCache.has(id)) {
+				this.detectCache.set(id, { at: 0, detected: true });
+			}
 		}
 		if (error) {
 			this.errors.set(id, error);
@@ -166,7 +201,11 @@ export function aggregate(
 		if (!state.active || !state.snapshot) {
 			continue;
 		}
-		const window = selectWindow(state.snapshot.windows, preference);
+		const measurableWindows = state.snapshot.windows.filter((w) => w.confidence !== 'unknown');
+		if (measurableWindows.length === 0) {
+			continue;
+		}
+		const window = selectWindow(measurableWindows, preference);
 		if (!window) {
 			continue;
 		}
@@ -192,8 +231,8 @@ export function aggregate(
 export function buildCombined(
 	registry: ProviderRegistry,
 	modelMappings: CombinedState['modelMappings'],
+	cfg: CoreConfig = loadCoreConfig(),
 ): CombinedState {
-	const cfg = readConfig();
 	const states = registry.states();
 	let cumulativeTokens = 0;
 	let cumulativeRequests = 0;

@@ -4,3 +4,15 @@ dist/
 .vscode-test/
 out/
 *.js.map
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+# Local private overlays & developer-local agent hooks (never commit machine-specific paths or private kits)
+*AgentKit/
+.claude/
+.codex/
+.mcp.json
+.ask-kit-state.json
+.agentkit-state.json
+.cocrutv/

@@ -1,0 +1,153 @@
+{
+  "schemaVersion": 2,
+  "activeProfile": "orchestration",
+  "externalKitPackPath": "",
+  "engines": {
+    "claude-code": {
+      "id": "claude-code",
+      "provider": "anthropic",
+      "label": "Claude Code CLI",
+      "enabled": true,
+      "defaultModel": "auto",
+      "defaultEffort": "high",
+      "maxConcurrency": 2,
+      "capabilities": ["code_edit", "shell_exec", "reasoning", "review", "audit", "testing", "git_ops", "long_context"],
+      "sandboxMode": "workspace-write"
+    },
+    "codex-cli": {
+      "id": "codex-cli",
+      "provider": "openai",
+      "label": "OpenAI Codex CLI",
+      "enabled": true,
+      "defaultModel": "auto",
+      "defaultEffort": "medium",
+      "maxConcurrency": 2,
+      "capabilities": ["code_edit", "shell_exec", "reasoning", "review", "audit", "testing", "git_ops", "fast_triage"],
+      "sandboxMode": "workspace-write"
+    },
+    "gemini-cli": {
+      "id": "gemini-cli",
+      "provider": "google",
+      "label": "Gemini / Neon CLI",
+      "enabled": true,
+      "defaultModel": "auto",
+      "defaultEffort": "high",
+      "maxConcurrency": 2,
+      "capabilities": ["code_edit", "shell_exec", "reasoning", "review", "audit", "testing", "long_context"],
+      "sandboxMode": "workspace-write"
+    },
+    "opencode-cli": {
+      "id": "opencode-cli",
+      "provider": "opencode",
+      "label": "OpenCode CLI",
+      "enabled": true,
+      "defaultModel": "auto",
+      "defaultEffort": "medium",
+      "maxConcurrency": 2,
+      "capabilities": ["code_edit", "shell_exec", "testing", "fast_triage"],
+      "sandboxMode": "workspace-write"
+    },
+    "deterministic-local": {
+      "id": "deterministic-local",
+      "provider": "local",
+      "label": "Deterministic Local Runner (Zero-LLM)",
+      "enabled": true,
+      "defaultModel": "none",
+      "defaultEffort": "low",
+      "maxConcurrency": 4,
+      "capabilities": ["deterministic", "shell_exec", "testing", "git_ops", "visual_check"],
+      "sandboxMode": "workspace-write"
+    }
+  },
+  "routing": [
+    {
+      "role": "orchestrator",
+      "requiredCapabilities": ["reasoning"],
+      "preferred": { "provider": "anthropic", "engine": "claude-code", "model": "auto", "effort": "high" },
+      "fallbacks": [
+        { "provider": "openai", "engine": "codex-cli", "model": "auto", "effort": "high" },
+        { "provider": "google", "engine": "gemini-cli", "model": "auto", "effort": "high" }
+      ]
+    },
+    {
+      "role": "implementer",
+      "complexity": "high",
+      "requiredCapabilities": ["code_edit", "shell_exec"],
+      "preferred": { "provider": "anthropic", "engine": "claude-code", "model": "auto", "effort": "high" },
+      "fallbacks": [
+        { "provider": "openai", "engine": "codex-cli", "model": "auto", "effort": "high" },
+        { "provider": "google", "engine": "gemini-cli", "model": "auto", "effort": "high" }
+      ]
+    },
+    {
+      "role": "implementer",
+      "requiredCapabilities": ["code_edit"],
+      "preferred": { "provider": "openai", "engine": "codex-cli", "model": "auto", "effort": "medium" },
+      "fallbacks": [
+        { "provider": "anthropic", "engine": "claude-code", "model": "auto", "effort": "medium" },
+        { "provider": "opencode", "engine": "opencode-cli", "model": "auto", "effort": "medium" }
+      ]
+    },
+    {
+      "role": "auditor",
+      "requiredCapabilities": ["audit"],
+      "preferred": { "provider": "openai", "engine": "codex-cli", "model": "auto", "effort": "high" },
+      "fallbacks": [
+        { "provider": "anthropic", "engine": "claude-code", "model": "auto", "effort": "high" },
+        { "provider": "google", "engine": "gemini-cli", "model": "auto", "effort": "high" }
+      ]
+    },
+    {
+      "role": "tester",
+      "requiredCapabilities": ["testing"],
+      "preferred": { "provider": "local", "engine": "deterministic-local", "model": "none", "effort": "low" },
+      "fallbacks": [
+        { "provider": "openai", "engine": "codex-cli", "model": "auto", "effort": "medium" }
+      ]
+    }
+  ],
+  "concurrency": {
+    "maxParallelTasks": 3,
+    "perProviderMax": {
+      "anthropic": 2,
+      "openai": 2,
+      "google": 2,
+      "opencode": 2,
+      "local": 4
+    }
+  },
+  "budgets": {
+    "maxTaskRetries": 2,
+    "maxQualificationIterations": 3,
+    "noProgressThreshold": 2,
+    "maxTaskDurationMs": 600000,
+    "maxMissionDurationMs": 3600000,
+    "maxMeasurableCostUsd": null,
+    "quotaExhaustionCutoffPercent": 95
+  },
+  "git": {
+    "strategy": "worktree",
+    "branchPrefix": "ask/task/",
+    "integrationBranchPrefix": "ask/mission/",
+    "worktreeBaseDir": ".ask-worktrees",
+    "autoCommitVerifiedTasks": true,
+    "generateStackedPrManifest": true
+  },
+  "security": {
+    "humanApprovalActions": [
+      "git_push",
+      "merge_to_main",
+      "release_publish",
+      "destructive_fs",
+      "external_network_write",
+      "install_global",
+      "schema_migration",
+      "credential_access"
+    ],
+    "allowedTools": [],
+    "disallowedTools": [],
+    "blockedCommandPatterns": [],
+    "requireIndependentAuditor": true,
+    "forbidTestWeakening": true
+  }
+}

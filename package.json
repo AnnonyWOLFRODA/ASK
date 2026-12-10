@@ -1,8 +1,14 @@
 {
   "name": "claude-opencode-usage-tracker",
-  "displayName": "AI Usage Tracker — Claude · Codex · OpenCode",
-  "description": "Real-time quota monitoring for Claude Pro/Max, OpenAI Codex and OpenCode Go (routatic), with per-provider detection, toggles and a combined status-bar total",
-  "version": "3.0.0",
+  "displayName": "ASK — Agent Supervision Kernel (COCRUTV)",
+  "description": "ASK (Agent Supervision Kernel): multi-provider agent orchestration (DAG missions, worktree isolation, qualification loops, human arbitration), AgentKit-compatible profiles & peer bus, verified quota tracking, atomic anti-collision locks, MCP server, Kanban sync & Android remote control",
+  "version": "4.0.0",
+  "bin": {
+    "ask": "./dist/cli.js",
+    "ask-mcp": "./dist/mcp-server.js",
+    "cocrutv": "./dist/cli.js",
+    "cocrutv-mcp": "./dist/mcp-server.js"
+  },
   "publisher": "ProjetResurgence",
   "icon": "resources/icon.png",
   "license": "MIT",
@@ -20,23 +26,59 @@
     "commands": [
       {
         "command": "claude-usage-monitor.showPopup",
-        "title": "Usage: Show Panel"
+        "title": "ASK: Open Agent Supervision Kernel"
       },
       {
         "command": "claude-usage-monitor.refresh",
-        "title": "Usage: Refresh"
+        "title": "ASK: Refresh Quotas & Agents"
       },
       {
         "command": "claude-usage-monitor.toggleProviders",
-        "title": "Usage: Enable / Disable Providers"
+        "title": "ASK: Enable / Disable Providers"
       },
       {
         "command": "claude-usage-monitor.editMappings",
-        "title": "Usage: Edit Model Mappings"
+        "title": "ASK: Edit Model Mappings"
+      },
+      {
+        "command": "claude-usage-monitor.openSettings",
+        "title": "ASK: Open Settings"
+      },
+      {
+        "command": "claude-usage-monitor.releaseAllLocks",
+        "title": "ASK: Release All Locks"
+      },
+      {
+        "command": "claude-usage-monitor.syncKanban",
+        "title": "ASK: Sync Kanban Board"
+      },
+      {
+        "command": "claude-usage-monitor.copyMcpConfig",
+        "title": "ASK: Copy MCP Server Config"
+      },
+      {
+        "command": "claude-usage-monitor.startDaemon",
+        "title": "ASK: Start / Inspect Core Daemon"
+      },
+      {
+        "command": "claude-usage-monitor.runDoctor",
+        "title": "ASK: Run Diagnostics (Doctor)"
+      },
+      {
+        "command": "claude-usage-monitor.configureIntegration",
+        "title": "ASK: Configure Claude Code & Codex Hooks"
+      },
+      {
+        "command": "claude-usage-monitor.createMission",
+        "title": "ASK: New Orchestrated Mission"
+      },
+      {
+        "command": "claude-usage-monitor.selectProfile",
+        "title": "ASK: Select & Sync Project Profile"
       }
     ],
     "configuration": {
-      "title": "AI Usage Tracker",
+      "title": "ASK — Agent Supervision Kernel",
       "properties": {
         "claude-usage-monitor.providers.claude.enabled": {
           "type": "boolean",
@@ -52,6 +94,156 @@
           "type": "boolean",
           "default": true,
           "description": "Count OpenCode Go usage via routatic-proxy in the status bar total. Detected from the routatic-proxy SQLite database."
+        },
+        "claude-usage-monitor.providers.copilot.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Count GitHub Copilot usage in the status bar total. Uses VS Code GitHub authentication, gh CLI hosts.yml, or copilotToken."
+        },
+        "claude-usage-monitor.providers.direct.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Count Direct API providers (DeepSeek, Kimi, MiniMax, GLM, Qwen) when API keys are configured."
+        },
+        "claude-usage-monitor.copilotToken": {
+          "type": "string",
+          "default": "",
+          "description": "Optional GitHub Copilot token override. Leave blank to auto-detect from VS Code GitHub session or gh CLI."
+        },
+        "claude-usage-monitor.directApis.deepseekKey": {
+          "type": "string",
+          "default": "",
+          "description": "Optional DeepSeek API key (or set DEEPSEEK_API_KEY)."
+        },
+        "claude-usage-monitor.directApis.kimiKey": {
+          "type": "string",
+          "default": "",
+          "description": "Optional Kimi / Moonshot API key (or set MOONSHOT_API_KEY)."
+        },
+        "claude-usage-monitor.directApis.minimaxKey": {
+          "type": "string",
+          "default": "",
+          "description": "Optional MiniMax API key (or set MINIMAX_API_KEY)."
+        },
+        "claude-usage-monitor.directApis.glmKey": {
+          "type": "string",
+          "default": "",
+          "description": "Optional GLM / Zhipu API key (or set GLM_API_KEY)."
+        },
+        "claude-usage-monitor.directApis.qwenKey": {
+          "type": "string",
+          "default": "",
+          "description": "Optional Qwen / DashScope API key (or set DASHSCOPE_API_KEY)."
+        },
+        "claude-usage-monitor.directApis.budgetUsd": {
+          "type": "number",
+          "default": 20,
+          "minimum": 1,
+          "description": "Monthly budget reference (USD) for direct API providers."
+        },
+        "claude-usage-monitor.daemon.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Start the local COCRUTV Core HTTP/SSE Daemon when VS Code opens (required for Android mobile app and widgets)."
+        },
+        "claude-usage-monitor.daemon.host": {
+          "type": "string",
+          "default": "127.0.0.1",
+          "description": "Bind host for the COCRUTV Core Daemon (use 0.0.0.0 or Tailscale IP for mobile device access)."
+        },
+        "claude-usage-monitor.daemon.port": {
+          "type": "number",
+          "default": 4848,
+          "minimum": 1024,
+          "maximum": 65535,
+          "description": "TCP port for the COCRUTV Core Daemon."
+        },
+        "claude-usage-monitor.daemon.token": {
+          "type": "string",
+          "default": "",
+          "description": "Optional Bearer token required by remote/mobile clients accessing the Daemon."
+        },
+        "claude-usage-monitor.notifications.desktop": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable OS/VS Code intrusive notifications for genuine interventions, blocked lock conflicts, and critical quota exhaustion."
+        },
+        "claude-usage-monitor.notifications.minimumSeverity": {
+          "type": "string",
+          "enum": [
+            "info",
+            "warning",
+            "error",
+            "critical"
+          ],
+          "default": "warning",
+          "description": "Minimum severity required before triggering intrusive desktop/VS Code alerts."
+        },
+        "claude-usage-monitor.notifications.cooldownMinutes": {
+          "type": "number",
+          "default": 15,
+          "minimum": 1,
+          "maximum": 240,
+          "description": "Default deduplication cooldown in minutes between repeated alerts."
+        },
+        "claude-usage-monitor.notifications.quietHoursStart": {
+          "type": "number",
+          "default": -1,
+          "minimum": -1,
+          "maximum": 23,
+          "description": "Hour of day (0-23) to begin quiet hours (suppresses non-critical popups). Set to -1 to disable."
+        },
+        "claude-usage-monitor.notifications.quietHoursEnd": {
+          "type": "number",
+          "default": -1,
+          "minimum": -1,
+          "maximum": 23,
+          "description": "Hour of day (0-23) when quiet hours end. Set to -1 to disable."
+        },
+        "claude-usage-monitor.notifications.ntfyUrl": {
+          "type": "string",
+          "default": "",
+          "description": "Optional ntfy server base URL (e.g. https://ntfy.sh) for mobile push notifications."
+        },
+        "claude-usage-monitor.notifications.ntfyTopic": {
+          "type": "string",
+          "default": "",
+          "description": "Optional ntfy topic name for mobile push notifications."
+        },
+        "claude-usage-monitor.localLlm.ollamaUrl": {
+          "type": "string",
+          "default": "http://127.0.0.1:11434",
+          "description": "Local Ollama URL for log/diff context compression (4B-8B model)."
+        },
+        "claude-usage-monitor.localLlm.model": {
+          "type": "string",
+          "default": "qwen2.5-coder:7b",
+          "description": "Local Ollama model tag used for context compression."
+        },
+        "claude-usage-monitor.kanban.filePath": {
+          "type": "string",
+          "default": "",
+          "description": "Path to local kanban.md file. Leave blank to auto-detect in workspace root."
+        },
+        "claude-usage-monitor.kanban.githubRepo": {
+          "type": "string",
+          "default": "",
+          "description": "GitHub repository (owner/repo) for Kanban sync. Leave blank to detect from .git/config."
+        },
+        "claude-usage-monitor.kanban.linearApiKey": {
+          "type": "string",
+          "default": "",
+          "description": "Optional Linear API key for remote Kanban sync."
+        },
+        "claude-usage-monitor.kanban.notionApiKey": {
+          "type": "string",
+          "default": "",
+          "description": "Optional Notion API integration token for Kanban sync."
+        },
+        "claude-usage-monitor.kanban.notionDatabaseId": {
+          "type": "string",
+          "default": "",
+          "description": "Optional Notion database ID for Kanban sync."
         },
         "claude-usage-monitor.codexPath": {
           "type": "string",
@@ -182,10 +374,12 @@
     "package": "npm run check-types && npm run lint && node esbuild.js --production",
     "compile-tests": "tsc -p . --outDir out",
     "watch-tests": "tsc -p . -w --outDir out",
-    "pretest": "npm run compile-tests && npm run compile && npm run lint",
+    "pretest": "npm run compile",
     "check-types": "tsc --noEmit",
     "lint": "eslint src",
-    "test": "vscode-test",
+    "test:unit": "npm run compile-tests && node --require ./scripts/test-vscode-preload.js --test out/test/*.test.js",
+    "test:vscode": "npm run package && npm run compile-tests && node scripts/run-vscode-host-tests.js",
+    "test": "npm run test:unit",
     "vsix": "npm run package && npx --yes @vscode/vsce package --no-dependencies"
   },
   "devDependencies": {

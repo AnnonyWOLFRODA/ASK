@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Type-check, lint, and production bundle
+        run: npm run package
+
+      - name: Unit & orchestration integration tests
+        run: npm run test:unit
+
+      - name: Verify VSIX packaging manifest has zero leaked files
+        shell: bash
+        run: |
+          LISTING="$(npx --yes @vscode/vsce ls)"
+          echo "$LISTING"
+          if echo "$LISTING" | grep -iE '^(android/|.*AgentKit/|\.claude/|\.codex/|\.mcp\.json)'; then
+            echo "::error::Disallowed files detected in VSIX package listing!"
+            exit 1
+          fi
