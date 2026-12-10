@@ -108,7 +108,7 @@ For CLI + MCP launchers on Windows from source:
 # Inside WSL terminal: download standalone CLI/MCP bundle + VSIX
 curl -fsSLO https://github.com/AnnonyWOLFRODA/ASK/releases/download/v5.0.0/ask-cli-5.0.0.tar.gz
 tar -xzf ask-cli-5.0.0.tar.gz
-./ask-cli-5.0.0/scripts/install-ask.sh --skip-build
+bash ./ask-cli-5.0.0/scripts/install-ask.sh --skip-build
 export PATH="$HOME/.ask/bin:$PATH"
 
 # Install extension inside the Remote-WSL VS Code window (run from VS Code WSL terminal)
@@ -122,7 +122,7 @@ code --install-extension ask-agent-supervision-kernel-5.0.0.vsix --force
 mkdir -p "$HOME/.local/share/ask"
 curl -fsSL https://github.com/AnnonyWOLFRODA/ASK/releases/download/v5.0.0/ask-cli-5.0.0.tar.gz \
   | tar -xz -C "$HOME/.local/share/ask"
-"$HOME/.local/share/ask/ask-cli-5.0.0/scripts/install-ask.sh" --skip-build
+bash "$HOME/.local/share/ask/ask-cli-5.0.0/scripts/install-ask.sh" --skip-build
 
 # Add ~/.ask/bin to PATH permanently
 echo 'export PATH="$HOME/.ask/bin:$PATH"' >> "$HOME/.bashrc"
