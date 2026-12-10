@@ -1,7 +1,8 @@
 name: Release
 
-# Pushing a `vX.Y.Z` tag builds the extension and publishes the .vsix as a
-# GitHub Release. Nothing else triggers a release, so `main` can move freely.
+# Pushing a `vX.Y.Z` tag builds, tests, verifies, and publishes the .vsix as a
+# GitHub Release (and optionally publishes to Visual Studio Marketplace when
+# `VSCE_PAT` is configured in repository secrets).
 on:
   push:
     tags:
@@ -18,7 +19,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
           cache: npm
 
       - name: Install dependencies
@@ -36,12 +37,30 @@ jobs:
           fi
           echo "VERSION=$PKG_VERSION" >> "$GITHUB_ENV"
 
-      # `package` runs check-types and lint, so a broken commit cannot be released.
+      # `package` runs check-types, lint, and production esbuild bundling.
       - name: Build
         run: npm run package
 
+      - name: Run unit & orchestration test suite
+        run: npm run test:unit
+
+      - name: Verify VSIX file list (zero private/android leaks)
+        run: |
+          LISTING="$(npx --yes @vscode/vsce ls)"
+          echo "$LISTING"
+          if echo "$LISTING" | grep -iE '^(android/|.*AgentKit/|\.claude/|\.codex/|\.mcp\.json)'; then
+            echo "::error::Disallowed files detected in VSIX package listing!"
+            exit 1
+          fi
+
       - name: Package .vsix
         run: npx --yes @vscode/vsce package --no-dependencies --out "claude-opencode-usage-tracker-${VERSION}.vsix"
+
+      - name: Verify .vsix integrity & SHA-256
+        run: |
+          ls -lh "claude-opencode-usage-tracker-${VERSION}.vsix"
+          sha256sum "claude-opencode-usage-tracker-${VERSION}.vsix" > "claude-opencode-usage-tracker-${VERSION}.vsix.sha256"
+          cat "claude-opencode-usage-tracker-${VERSION}.vsix.sha256"
 
       - name: Extract release notes from CHANGELOG
         run: |
@@ -60,18 +79,32 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # A tag like v3.1.0-rc1 publishes without becoming "Latest".
+          # A tag like v4.0.0-rc1 publishes without becoming "Latest".
           case "$VERSION" in
             *-*) PRERELEASE=--prerelease ;;
             *)   PRERELEASE= ;;
           esac
           gh release create "$GITHUB_REF_NAME" \
             "claude-opencode-usage-tracker-${VERSION}.vsix" \
-            --title "$GITHUB_REF_NAME" \
+            "claude-opencode-usage-tracker-${VERSION}.vsix.sha256" \
+            --title "ASK $GITHUB_REF_NAME" \
             --notes-file release-notes.md \
             --verify-tag $PRERELEASE
+
+      - name: Publish to Visual Studio Marketplace (optional when VSCE_PAT secret is set)
+        if: ${{ !contains(github.ref_name, '-') }}
+        env:
+          VSCE_PAT: ${{ secrets.VSCE_PAT }}
+        run: |
+          if [ -n "$VSCE_PAT" ]; then
+            npx --yes @vscode/vsce publish --packagePath "claude-opencode-usage-tracker-${VERSION}.vsix" -p "$VSCE_PAT"
+          else
+            echo "VSCE_PAT secret not configured — skipping Visual Studio Marketplace publish (VSIX is attached to GitHub Release)."
+          fi
 
       - uses: actions/upload-artifact@v4
         with:
           name: vsix
-          path: '*.vsix'
+          path: |
+            *.vsix
+            *.vsix.sha256
