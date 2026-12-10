@@ -63,7 +63,7 @@ export class CocrutvCore extends EventEmitter {
 
 	constructor(options: CocrutvCoreOptions = {}) {
 		super();
-		this.version = options.version ?? '4.0.1';
+		this.version = options.version ?? '5.0.0';
 		this.getConfig = options.getConfig ?? (() => loadCoreConfig());
 		this.getModelMappings = options.getModelMappings ?? (() => getDefaultMappings());
 

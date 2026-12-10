@@ -144,7 +144,7 @@ export function resolveBuiltinAssetsDir(): string {
 	return candidates.find((c) => fs.existsSync(c)) ?? candidates[0];
 }
 
-export function loadKitCatalog(packPath?: string, currentVersion = '4.0.1'): KitProfileCatalog {
+export function loadKitCatalog(packPath?: string, currentVersion = '5.0.0'): KitProfileCatalog {
 	if (packPath && packPath.trim()) {
 		const resolved = path.resolve(packPath.trim());
 		const manifestPath = path.join(resolved, 'agentkit.json');

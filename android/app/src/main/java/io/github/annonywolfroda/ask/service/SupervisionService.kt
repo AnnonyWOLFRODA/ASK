@@ -1,4 +1,4 @@
-package com.cocrutv.mobile.service
+package io.github.annonywolfroda.ask.service
 
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -10,11 +10,11 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
-import com.cocrutv.mobile.data.CocrutvApiClient
-import com.cocrutv.mobile.data.ConfigPrefs
-import com.cocrutv.mobile.ui.MainActivity
-import com.cocrutv.mobile.widget.AgentWidgetProvider
-import com.cocrutv.mobile.widget.QuotaWidgetProvider
+import io.github.annonywolfroda.ask.data.AskApiClient
+import io.github.annonywolfroda.ask.data.ConfigPrefs
+import io.github.annonywolfroda.ask.ui.MainActivity
+import io.github.annonywolfroda.ask.widget.AgentWidgetProvider
+import io.github.annonywolfroda.ask.widget.QuotaWidgetProvider
 import org.json.JSONObject
 import java.util.Calendar
 import java.util.concurrent.atomic.AtomicBoolean
@@ -72,7 +72,7 @@ class SupervisionService : Service() {
 
     private fun runLoop() {
         val prefs = ConfigPrefs(this)
-        val client = CocrutvApiClient(prefs)
+        val client = AskApiClient(prefs)
         while (running.get()) {
             try {
                 client.fetchStatus()
@@ -196,7 +196,7 @@ class SupervisionService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     companion object {
-        const val ACTION_LOCAL_STATUS_UPDATED = "com.cocrutv.mobile.LOCAL_STATUS_UPDATED"
+        const val ACTION_LOCAL_STATUS_UPDATED = "io.github.annonywolfroda.ask.LOCAL_STATUS_UPDATED"
         const val EXTRA_DAEMON_URL = "daemon_url"
         const val EXTRA_DAEMON_TOKEN = "daemon_token"
         const val CHANNEL_SERVICE = "ask_service"

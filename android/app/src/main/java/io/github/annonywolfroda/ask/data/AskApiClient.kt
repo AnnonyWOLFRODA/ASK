@@ -1,4 +1,4 @@
-package com.cocrutv.mobile.data
+package io.github.annonywolfroda.ask.data
 
 import android.content.Context
 import org.json.JSONObject
@@ -10,7 +10,7 @@ import java.net.URL
 import java.net.URLEncoder
 
 class ConfigPrefs(context: Context) {
-    private val prefs = context.getSharedPreferences("cocrutv_prefs", Context.MODE_PRIVATE)
+    private val prefs = context.getSharedPreferences("ask_prefs", Context.MODE_PRIVATE)
 
     var daemonUrl: String
         get() = prefs.getString("daemon_url", "http://10.0.2.2:4848") ?: "http://10.0.2.2:4848"
@@ -37,7 +37,7 @@ class ConfigPrefs(context: Context) {
         set(value) = prefs.edit().putBoolean("notify_minor_warnings", value).apply()
 }
 
-class CocrutvApiClient(private val prefs: ConfigPrefs) {
+class AskApiClient(private val prefs: ConfigPrefs) {
     private fun openConnection(path: String, method: String): HttpURLConnection {
         val base = prefs.daemonUrl.trimEnd('/')
         val conn = URL("$base$path").openConnection() as HttpURLConnection

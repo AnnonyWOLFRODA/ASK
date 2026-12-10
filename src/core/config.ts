@@ -141,6 +141,142 @@ export interface LegacyHomeMigrationResult {
 	targetDir: string;
 	copiedFiles: string[];
 	skippedFiles: string[];
+	stoppedLegacyDaemonPid?: number;
+	walCheckpointed?: boolean;
+	sqliteIntegrityOk?: boolean | 'skipped';
+}
+
+function isPidAliveSync(pid: number): boolean {
+	if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) {
+		return false;
+	}
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+function sleepSync(ms: number): void {
+	try {
+		const sab = new SharedArrayBuffer(4);
+		Atomics.wait(new Int32Array(sab), 0, 0, ms);
+	} catch {
+		const end = Date.now() + ms;
+		while (Date.now() < end) {
+			/* busy fallback */
+		}
+	}
+}
+
+/**
+ * Stops any legacy background daemon recorded in `<legacyDir>/daemon.json` so that
+ * no stale COCRUTV daemon can keep running in parallel or emit duplicate notifications,
+ * and ensures SQLite WAL handles are released before migration.
+ */
+export function stopLegacyDaemonIfRunning(
+	legacyDir = path.join(os.homedir(), '.cocrutv'),
+	dryRun = false,
+): { found: boolean; stoppedPid?: number } {
+	const metaPath = path.join(legacyDir, 'daemon.json');
+	if (!fs.existsSync(metaPath)) {
+		return { found: false };
+	}
+	try {
+		const meta = JSON.parse(fs.readFileSync(metaPath, 'utf-8')) as { pid?: number };
+		const pid = typeof meta.pid === 'number' ? meta.pid : 0;
+		if (!isPidAliveSync(pid)) {
+			if (!dryRun) {
+				try {
+					fs.unlinkSync(metaPath);
+				} catch {
+					/* ignore */
+				}
+			}
+			return { found: false };
+		}
+		if (dryRun) {
+			return { found: true, stoppedPid: pid };
+		}
+		try {
+			process.kill(pid, 'SIGTERM');
+		} catch {
+			/* ignore */
+		}
+		for (let i = 0; i < 20 && isPidAliveSync(pid); i++) {
+			sleepSync(100);
+		}
+		if (isPidAliveSync(pid)) {
+			try {
+				process.kill(pid, 'SIGKILL');
+			} catch {
+				/* ignore */
+			}
+			for (let i = 0; i < 10 && isPidAliveSync(pid); i++) {
+				sleepSync(100);
+			}
+		}
+		try {
+			fs.unlinkSync(metaPath);
+		} catch {
+			/* ignore */
+		}
+		return { found: true, stoppedPid: pid };
+	} catch {
+		return { found: false };
+	}
+}
+
+function checkpointSqliteWal(dbFilePath: string): boolean {
+	if (!fs.existsSync(dbFilePath)) {
+		return false;
+	}
+	try {
+		const sqliteMod = require('node:sqlite') as {
+			DatabaseSync?: new (p: string) => { exec(sql: string): void; close(): void };
+		};
+		if (!sqliteMod?.DatabaseSync) {
+			return false;
+		}
+		const db = new sqliteMod.DatabaseSync(dbFilePath);
+		try {
+			db.exec('PRAGMA busy_timeout = 5000;');
+			db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+		} finally {
+			db.close();
+		}
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+function verifySqliteIntegrity(dbFilePath: string): boolean | 'skipped' {
+	if (!fs.existsSync(dbFilePath)) {
+		return 'skipped';
+	}
+	try {
+		const sqliteMod = require('node:sqlite') as {
+			DatabaseSync?: new (p: string) => {
+				prepare(sql: string): { get(): Record<string, unknown> | undefined };
+				close(): void;
+			};
+		};
+		if (!sqliteMod?.DatabaseSync) {
+			return 'skipped';
+		}
+		const db = new sqliteMod.DatabaseSync(dbFilePath);
+		try {
+			const row = db.prepare('PRAGMA integrity_check').get();
+			const val = row ? String(Object.values(row)[0] ?? '').toLowerCase() : '';
+			return val === 'ok';
+		} finally {
+			db.close();
+		}
+	} catch {
+		return false;
+	}
 }
 
 function copyDirRecursiveNonDestructive(
@@ -150,14 +286,21 @@ function copyDirRecursiveNonDestructive(
 	copied: string[],
 	skipped: string[],
 	dryRun: boolean,
+	skipWalSidecars: boolean,
 ): void {
 	if (!dryRun) {
 		fs.mkdirSync(dstDir, { recursive: true, mode: 0o700 });
 	}
 	for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
 		const name = entry.name;
-		// Skip ephemeral runtime tokens & launcher binaries (launchers are regenerated cleanly for targetDir)
-		if (name === 'daemon-admin.token' || name === 'bin' || name === '.migrated-from-cocrutv') {
+		// Skip ephemeral runtime tokens, stale daemon PID files, launcher binaries & checkpointed WAL sidecars
+		if (
+			name === 'daemon-admin.token' ||
+			name === 'daemon.json' ||
+			name === 'bin' ||
+			name === '.migrated-from-cocrutv' ||
+			(skipWalSidecars && (name === 'state.db-wal' || name === 'state.db-shm'))
+		) {
 			skipped.push(relPrefix ? `${relPrefix}/${name}` : name);
 			continue;
 		}
@@ -165,7 +308,7 @@ function copyDirRecursiveNonDestructive(
 		const dstPath = path.join(dstDir, name);
 		const rel = relPrefix ? `${relPrefix}/${name}` : name;
 		if (entry.isDirectory()) {
-			copyDirRecursiveNonDestructive(srcPath, dstPath, rel, copied, skipped, dryRun);
+			copyDirRecursiveNonDestructive(srcPath, dstPath, rel, copied, skipped, dryRun, false);
 		} else if (entry.isFile()) {
 			if (fs.existsSync(dstPath)) {
 				skipped.push(rel);
@@ -186,8 +329,12 @@ function copyDirRecursiveNonDestructive(
 
 /**
  * Safe, non-destructive, idempotent migration from legacy `~/.cocrutv` to canonical `~/.ask`.
- * Preserves ALL databases (`state.db` + WAL/SHM, `state.json`), policies (`ask.config.json`, `config.json`),
- * missions, quotas, backups, and secrets. Never deletes the legacy folder so rollback remains trivial.
+ * - Stops any active legacy daemon (`daemon.json`) before touching SQLite to avoid dual-daemon races
+ *   and duplicate notifications.
+ * - Checkpoints SQLite WAL (`PRAGMA wal_checkpoint(TRUNCATE)`) before copying `state.db` and verifies
+ *   `PRAGMA integrity_check` on the migrated database.
+ * - Preserves ALL databases, policies, missions, quotas, backups, and secrets. Never deletes the legacy
+ *   folder so rollback remains trivial.
  */
 export function migrateLegacyHomeDir(options: {
 	legacyDir?: string;
@@ -204,19 +351,64 @@ export function migrateLegacyHomeDir(options: {
 		return { status: 'no_legacy_data', sourceDir, targetDir, copiedFiles, skippedFiles };
 	}
 
+	// Even if already migrated, ensure no zombie legacy daemon is still running in parallel
+	const daemonStop = stopLegacyDaemonIfRunning(sourceDir, dryRun);
+
 	const receiptPath = path.join(targetDir, '.migrated-from-cocrutv');
 	if (fs.existsSync(receiptPath)) {
-		return { status: 'already_migrated', sourceDir, targetDir, copiedFiles, skippedFiles };
+		return {
+			status: 'already_migrated',
+			sourceDir,
+			targetDir,
+			copiedFiles,
+			skippedFiles,
+			stoppedLegacyDaemonPid: daemonStop.stoppedPid,
+		};
 	}
 
-	copyDirRecursiveNonDestructive(sourceDir, targetDir, '', copiedFiles, skippedFiles, dryRun);
+	const legacyDbPath = path.join(sourceDir, 'state.db');
+	const walCheckpointed = !dryRun ? checkpointSqliteWal(legacyDbPath) : false;
+
+	copyDirRecursiveNonDestructive(
+		sourceDir,
+		targetDir,
+		'',
+		copiedFiles,
+		skippedFiles,
+		dryRun,
+		walCheckpointed,
+	);
 
 	if (dryRun) {
-		return { status: 'dry_run', sourceDir, targetDir, copiedFiles, skippedFiles };
+		return {
+			status: 'dry_run',
+			sourceDir,
+			targetDir,
+			copiedFiles,
+			skippedFiles,
+			stoppedLegacyDaemonPid: daemonStop.stoppedPid,
+		};
 	}
 
-	if (copiedFiles.length === 0 && fs.existsSync(path.join(targetDir, 'state.db'))) {
-		return { status: 'already_migrated', sourceDir, targetDir, copiedFiles, skippedFiles };
+	const targetDbPath = path.join(targetDir, 'state.db');
+	const sqliteIntegrityOk = copiedFiles.includes('state.db')
+		? verifySqliteIntegrity(targetDbPath)
+		: 'skipped';
+	if (sqliteIntegrityOk === false) {
+		throw new Error(`Migrated SQLite database at ${targetDbPath} failed PRAGMA integrity_check`);
+	}
+
+	if (copiedFiles.length === 0 && fs.existsSync(targetDbPath)) {
+		return {
+			status: 'already_migrated',
+			sourceDir,
+			targetDir,
+			copiedFiles,
+			skippedFiles,
+			stoppedLegacyDaemonPid: daemonStop.stoppedPid,
+			walCheckpointed,
+			sqliteIntegrityOk,
+		};
 	}
 
 	fs.mkdirSync(targetDir, { recursive: true, mode: 0o700 });
@@ -228,6 +420,9 @@ export function migrateLegacyHomeDir(options: {
 				sourceDir,
 				targetDir,
 				copiedFiles,
+				stoppedLegacyDaemonPid: daemonStop.stoppedPid ?? null,
+				walCheckpointed,
+				sqliteIntegrityOk,
 				note: 'Legacy directory was preserved untouched for safe rollback.',
 			},
 			null,
@@ -236,7 +431,16 @@ export function migrateLegacyHomeDir(options: {
 		{ encoding: 'utf-8', mode: 0o600 },
 	);
 
-	return { status: 'migrated', sourceDir, targetDir, copiedFiles, skippedFiles };
+	return {
+		status: 'migrated',
+		sourceDir,
+		targetDir,
+		copiedFiles,
+		skippedFiles,
+		stoppedLegacyDaemonPid: daemonStop.stoppedPid,
+		walCheckpointed,
+		sqliteIntegrityOk,
+	};
 }
 
 export function coreConfigPath(homeDir = askHomeDir()): string {

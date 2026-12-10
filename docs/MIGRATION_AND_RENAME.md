@@ -23,8 +23,8 @@ This document inventories every renamed surface, documents temporary invisible c
 | **Workspace Kanban File** | `.cocrutv/kanban.md` | `.ask/kanban.md` | Updated (+ fallback read) |
 | **VSIX Release Artifact** | `claude-opencode-usage-tracker-<ver>.vsix` | `ask-agent-supervision-kernel-<ver>.vsix` | Updated in `package.json` & CI |
 | **Android App UI & Channels** | `COCRUTV Supervision`, `cocrutv_*` channels | `ASK Supervision`, `ask_*` channels | Updated |
-| **Android `applicationId`** | `com.cocrutv.mobile` | Target: `com.ask.mobile` (see §4 before store publish) | Documented / gated |
-| **GitHub Repository** | `AnnonyWOLFRODA/COCRUTV` | Target: `AnnonyWOLFRODA/ASK` (see §5 — requires explicit authorization) | Prepared / gated |
+| **Android `applicationId`** | `com.cocrutv.mobile` | `io.github.annonywolfroda.ask` (`versionName = "5.0.0"`) | Adopted in `v5.0.0` |
+| **GitHub Repository** | `AnnonyWOLFRODA/COCRUTV` | `AnnonyWOLFRODA/ASK` | Renamed for `v5.0.0` |
 
 ---
 
@@ -88,14 +88,12 @@ ask integrate --scope workspace --apply     # creates automatic backup before up
   3. **`SecretStorage` & `globalState` partitioning**: VS Code isolates `context.secrets` and `context.globalState` strictly per extension ID. Tokens previously saved *only* inside VS Code `SecretStorage` (GitHub/Linear/Notion Kanban tokens entered via the old extension UI) cannot be read across different extension IDs and must be re-entered once after switching to `annonywolfroda.ask-agent-supervision-kernel`. Daemon data (`~/.ask/state.db`, quotas, missions, approvals, policies, decision audits) is stored outside VS Code and is **100% preserved**.
   4. **Visual Studio Marketplace**: Publishing under `annonywolfroda` requires a registered VS Marketplace publisher with ID `annonywolfroda` and an Azure DevOps PAT configured in repository secret `VSCE_PAT`. (GitHub Releases VSIX distribution works immediately without a Marketplace publisher.)
 
-### 4.2 Android `applicationId` Change
-- **Current**: `applicationId = "com.cocrutv.mobile"`, `namespace = "com.cocrutv.mobile"` (user-facing app name, widgets, and notification channels are already rebranded to `ASK Supervision` / `ask_*`).
-- **Target**: `applicationId = "com.ask.mobile"` (or `io.github.annonywolfroda.ask` to guarantee global uniqueness on Google Play, since `com.ask.*` may collide with existing Play Store packages!).
-- **Consequences BEFORE any store publication**:
-  1. **No in-place upgrade**: Android treats a new `applicationId` as a separate app. Existing sideloaded installs of `com.cocrutv.mobile` will NOT update in-place; the user must uninstall the old APK and re-enter the daemon URL + Bearer token once.
-  2. **Notification channels**: Android notification channels are now `ask_service`, `ask_intervention`, `ask_quota`, `ask_locks`.
-  3. **Google Play Store**: Because the Android app has **not** been published to Google Play yet, switching `applicationId` to a reverse-domain unique ID (recommended: `io.github.annonywolfroda.ask`) **before** the first Play Store upload is safe and avoids permanent lock-in to `com.cocrutv.mobile`. Changing it *after* Play Store publication is impossible without creating a brand-new store listing.
-  4. **Current decision**: `applicationId` is intentionally left untouched until explicit user authorization of the final reverse-domain Android ID (`io.github.annonywolfroda.ask` vs `com.ask.mobile`).
+### 4.2 Android `applicationId` Change (`com.cocrutv.mobile` → `io.github.annonywolfroda.ask`)
+- **Adopted in `v5.0.0`**: `applicationId = "io.github.annonywolfroda.ask"`, `namespace = "io.github.annonywolfroda.ask"`, `versionCode = 2`, `versionName = "5.0.0"`.
+- **Consequences**:
+  1. **No in-place upgrade over legacy `com.cocrutv.mobile` APK**: Android treats `io.github.annonywolfroda.ask` as a distinct app. Uninstall the old debug APK (`adb uninstall com.cocrutv.mobile`) before installing `ask-android-5.0.0.apk`, then re-enter the daemon URL + Bearer token once.
+  2. **Notification channels**: Android channels are `ask_service`, `ask_intervention`, `ask_quota`, `ask_locks`, and `SupervisionService` enforces `recipient == "human" && deliverToUser == true` before alerting the phone.
+  3. **Global Play Store uniqueness**: Reverse-domain `io.github.annonywolfroda.ask` guarantees zero collision on Google Play (unlike generic `com.ask.*`).
 
 ---
 

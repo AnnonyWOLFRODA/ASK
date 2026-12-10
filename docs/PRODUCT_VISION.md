@@ -1,11 +1,11 @@
-# Vision Produit & Roadmap Stratégique — COCRUTV
+# Vision Produit & Roadmap Stratégique — ASK
 *Plateforme de supervision, d'observabilité et de coordination unifiée pour assistants de développement IA*
 
 ---
 
 ## 1. Présentation Générale du Projet
 
-**COCRUTV** (`claude-opencode-usage-tracker`) est né d'un besoin concret : surveiller en temps réel la consommation, les quotas et les fenêtres glissantes des assistants de programmation IA (Claude Pro/Max, OpenAI Codex, OpenCode Go). 
+**ASK** (`ask-agent-supervision-kernel`) est né d'un besoin concret : surveiller en temps réel la consommation, les quotas et les fenêtres glissantes des assistants de programmation IA (Claude Pro/Max, OpenAI Codex, OpenCode Go). 
 
 Alors que le flux de travail des développeurs modernes se transforme rapidement vers un modèle **multi-agents et multi-fournisseurs**, les développeurs se retrouvent confrontés à une fragmentation critique :
 - Multiplicité des abonnements, des modèles de facturation et des politiques de limitation (fenêtres courtes de 5 heures, quotas hebdomadaires, crédits prépayés, plafonds de dépenses).
@@ -15,11 +15,11 @@ Alors que le flux de travail des développeurs modernes se transforme rapidement
 
 ### Évolution de la Vision
 
-COCRUTV évolue d'un **moniteur de quotas dans la barre d'état VS Code** vers une véritable **tour de contrôle, d'observabilité et de coordination multi-agents**.
+ASK évolue d'un **moniteur de quotas dans la barre d'état VS Code** vers une véritable **tour de contrôle, d'observabilité et de coordination multi-agents**.
 
 ```
 ┌────────────────────────────────────────────────────────────────────────┐
-│                          VISION COCRUTV                                │
+│                          VISION ASK                                │
 │                                                                        │
 │   [ Suivi des Quotas ]       [ Coordination ]       [ Supervision ]   │
 │   Claude · Codex · Copilot   Locks · Contexte       VS Code · CLI     │
@@ -31,7 +31,7 @@ COCRUTV évolue d'un **moniteur de quotas dans la barre d'état VS Code** vers u
 │                              ▼                                         │
 │                    ┌──────────────────┐                                │
 │                    │   Serveur MCP    │                                │
-│                    │  COCRUTV Core    │                                │
+│                    │  ASK Core    │                                │
 │                    └──────────────────┘                                │
 └────────────────────────────────────────────────────────────────────────┘
 ```
@@ -42,7 +42,7 @@ Le projet ne vise **ni à remplacer les agents d'exécution** (Claude Code, Code
 
 ## 2. Principes Directeurs
 
-1. **Non-substitution des agents** : Ne pas chercher à réécrire un énième agent de code. COCRUTV s'interface avec les outils officiels ou communautaires existants et améliore leur cohabitation.
+1. **Non-substitution des agents** : Ne pas chercher à réécrire un énième agent de code. ASK s'interface avec les outils officiels ou communautaires existants et améliore leur cohabitation.
 2. **Priorité aux données authentiques et vérifiables** : Ne jamais inventer d'indicateurs artificiels. Si un fournisseur n'expose pas de métrique de reset ou de volume de requêtes, le signaler explicitement plutôt que d'extrapoler.
 3. **Respect de l'outillage existant** : Ne pas concurrencer les gestionnaires de projet (GitHub Projects, Linear, Notion, Jira, Trello) ; s'y connecter via des connecteurs modulaires et des passerelles ouvertes (notamment MCP).
 4. **Coordination invisible et automatique** : Réduire la friction humaine. Les verrous de sessions partagées, la détection des collisions et les alertes d'épuisement doivent fonctionner de manière proactive et silencieuse.
@@ -77,13 +77,13 @@ Les fonctionnalités sont classées selon quatre états stricts :
 | **VS Code** | Association du quota au Workspace et Projet Git actif | **Prévu** | `WorkspaceContextManager` | P1 |
 | **Multi-Agents** | Détection d'agents concurrents sur le même Workspace | **Prévu** | `AgentCoordinator` | P0 |
 | **Multi-Agents** | Verrouillage automatique de session (Anti-collision, debounce 300ms) | **Prévu** | `SessionLockEngine` | P0 |
-| **MCP** | Serveur MCP COCRUTV (exposition quotas, verrous, tâches) | **Prévu** | `McpServerModule` | P0 |
+| **MCP** | Serveur MCP ASK (exposition quotas, verrous, tâches) | **Prévu** | `McpServerModule` | P0 |
 | **MCP** | Client / Intégrateur MCP pour serveurs de contexte tiers | **Prévu** | `McpClientModule` | P1 |
 | **Kanban** | Connecteur fichier local `kanban.md` & CLI kanban | **Prévu** | `LocalKanbanConnector` | P1 |
 | **Kanban** | Connecteurs distants (GitHub Projects, Linear, Notion, Jira) | **Prévu** | `RemoteKanbanConnectors` | P2 |
 | **Graphe** | Graphe de contexte unifié (Projet ↔ Session ↔ Agent ↔ Task) | **Prévu** | `ProjectGraphStore` | P2 |
-| **Mobile** | Application Android de supervision (Flutter ou Kotlin natif) | **Prévu** | `cocrutv-mobile` | P2 |
-| **Mobile** | Widgets Android de suivi en temps réel | **Prévu** | `cocrutv-mobile-widget` | P2 |
+| **Mobile** | Application Android de supervision (Flutter ou Kotlin natif) | **Prévu** | `ASK-mobile` | P2 |
+| **Mobile** | Widgets Android de suivi en temps réel | **Prévu** | `ASK-mobile-widget` | P2 |
 | **Alertes** | Notifications push mobiles & desktop (seuils, fin de tâche, blocage) | **Prévu** | `NotificationHub` | P1 |
 | **IA Locale** | Intégration optionnelle d'un LLM local léger (4B–8B via MCP) | **Exploratoire** | `LocalLlmBridge` | P3 |
 | **Observabilité**| Benchmark de productivité et ratios coût/succès par modèle | **Exploratoire** | `MetricsAggregator` | P3 |
@@ -123,7 +123,7 @@ Sans coordination, ces agents ignorent mutuellement leurs actions. Ils risquent 
 
 ```
 ┌────────────────────────────────────────────────────────────────────────┐
-│                   COORDINATION MULTI-AGENTS COCRUTV                   │
+│                   COORDINATION MULTI-AGENTS ASK                   │
 │                                                                        │
 │   Agent A (Claude Code)           Agent B (Codex)                     │
 │         │                               │                              │
@@ -133,7 +133,7 @@ Sans coordination, ces agents ignorent mutuellement leurs actions. Ils risquent 
 │         │                               │                              │
 │         ▼                               │                              │
 │   ┌────────────────────────────────┐    │                              │
-│   │   COCRUTV Session Lock Engine   │◄───┘                              │
+│   │   ASK Session Lock Engine   │◄───┘                              │
 │   │   - Debounce 300-350ms         │    Accès refusé / En attente      │
 │   │   - Lease expiring (TTL 10s)   │    "Verrouillé par Claude Code"   │
 │   │   - Fencing token #42          │                                   │
@@ -167,7 +167,7 @@ Empêcher que deux agents ne modifient simultanément les mêmes fichiers ou ne 
 - **Jeton d'Escrime (Fencing Tokens)** :
   - Attribution d'un numéro d'ordre incrémental strict à chaque prise de verrou. Toute opération arrivant avec un jeton obsolète est rejetée par le système de fichiers ou le contrôleur de session.
 - **Identification du Détenteur** :
-  - Tout verrou porte l'identifiant clair de l'agent détenteur (ex. `Claude-Code#12480 (Workspace: COCRUTV)`), visible dans la barre d'état et sur l'application mobile.
+  - Tout verrou porte l'identifiant clair de l'agent détenteur (ex. `Claude-Code#12480 (Workspace: ASK)`), visible dans la barre d'état et sur l'application mobile.
 - **Libération Propre & Forçage Manuel** :
   - Libération immédiate dès la fin de l'opération critique, avec possibilité pour le développeur de forcer la libération d'un verrou bloqué via la commande VS Code `Usage: Release All Locks`.
 
@@ -175,18 +175,18 @@ Empêcher que deux agents ne modifient simultanément les mêmes fichiers ou ne 
 
 ### 4.4. Intégration MCP (Model Context Protocol)
 
-COCRUTV doit exploiter le protocole ouvert **MCP** sous deux angles complémentaires :
+ASK doit exploiter le protocole ouvert **MCP** sous deux angles complémentaires :
 
 ```
 ┌────────────────────────────────────────────────────────────────────────┐
-│                        INTÉGRATION MCP COCRUTV                         │
+│                        INTÉGRATION MCP ASK                         │
 │                                                                        │
 │   ASSISTANTS IA                           OUTILS TIERS GESTION PROJET │
 │   Claude Code · Codex · OpenCode          Linear · GitHub · Notion    │
 │            │                                         ▲                │
 │            ▼ (MCP Client)                            │ (MCP Server)   │
 │   ┌──────────────────────────────────────────────────────────────┐    │
-│   │                       COCRUTV CORE                           │    │
+│   │                       ASK CORE                           │    │
 │   │                                                              │    │
 │   │  [ EN TANT QUE SERVEUR MCP ]     [ EN TANT QUE CLIENT MCP ]  │    │
 │   │  - get_quotas_status             - linear_mcp_client         │    │
@@ -198,15 +198,15 @@ COCRUTV doit exploiter le protocole ouvert **MCP** sous deux angles complémenta
 └────────────────────────────────────────────────────────────────────────┘
 ```
 
-#### 1. COCRUTV en tant que Serveur MCP
+#### 1. ASK en tant que Serveur MCP
 Exposer une suite d'outils et de ressources standardisés accessibles à n'importe quel assistant compatible MCP :
-- `cocrutv/get_quotas` : Permet à un agent de vérifier si son propre quota ou celui d'un modèle alternatif est suffisant avant de lancer une grosse tâche.
-- `cocrutv/acquire_lock(path, reason)` : Permet à un agent de réserver formellement un fichier ou un module avant modification.
-- `cocrutv/release_lock(path)` : Libère la ressource après validation ou échec.
-- `cocrutv/get_project_context(query)` : Récupère les résumés et découvertes récents partagés par d'autres agents sur le même workspace.
-- `cocrutv/report_status(status, progress, error)` : Signale l'état actuel de l'agent pour affichage sur le tableau de bord et l'application mobile.
+- `ASK/get_quotas` : Permet à un agent de vérifier si son propre quota ou celui d'un modèle alternatif est suffisant avant de lancer une grosse tâche.
+- `ASK/acquire_lock(path, reason)` : Permet à un agent de réserver formellement un fichier ou un module avant modification.
+- `ASK/release_lock(path)` : Libère la ressource après validation ou échec.
+- `ASK/get_project_context(query)` : Récupère les résumés et découvertes récents partagés par d'autres agents sur le même workspace.
+- `ASK/report_status(status, progress, error)` : Signale l'état actuel de l'agent pour affichage sur le tableau de bord et l'application mobile.
 
-#### 2. COCRUTV en tant que Client et Intégrateur MCP
+#### 2. ASK en tant que Client et Intégrateur MCP
 - Se connecter aux serveurs MCP existants (ex. serveurs MCP GitHub, Linear, Notion, PostgreSQL) pour récupérer directement les contextes métier et les tickets sans devoir coder des intégrations d'API propriétaires complexes.
 
 ---
@@ -214,7 +214,7 @@ Exposer une suite d'outils et de ressources standardisés accessibles à n'impor
 ### 4.5. Intégrations Kanban et Gestion de Projets
 
 #### Règle Fondamentale
-COCRUTV ne stocke pas de doublons et **ne concurrence aucun outil de gestion de projet**. Il agit comme un pont de synchronisation entre le code produit par les agents et l'état des tickets.
+ASK ne stocke pas de doublons et **ne concurrence aucun outil de gestion de projet**. Il agit comme un pont de synchronisation entre le code produit par les agents et l'état des tickets.
 
 #### Fournisseurs Pris en Charge (Connecteurs Modulaires)
 1. **Fichiers Locaux `kanban.md`** :
@@ -236,7 +236,7 @@ COCRUTV ne stocke pas de doublons et **ne concurrence aucun outil de gestion de 
 
 ### 4.6. Graphe de Contexte de Projet
 
-Pour comprendre l'état complet du développement, COCRUTV définit un modèle relationnel unifié reliant les artefacts techniques et humains :
+Pour comprendre l'état complet du développement, ASK définit un modèle relationnel unifié reliant les artefacts techniques et humains :
 
 ```mermaid
 graph TD
@@ -262,7 +262,7 @@ Ce modèle permet de répondre instantanément à des questions transverses :
 #### Rôle et Périmètre
 L'intégration d'un petit modèle open-source (4B à 8B paramètres, ex. Qwen 2.5 Coder 7B, Llama 3.2 3B, DeepSeek R1 Distill 7B) exécuté localement (via Ollama, llama.cpp ou ONNX Runtime).
 - **Ce qu'il N'EST PAS** : Il n'est pas le coordinateur principal ni le générateur de code complexe du projet.
-- **Ce qu'IL EST** : Un assistant d'infrastructure spécialisé, callable via MCP par COCRUTV ou les grands agents payants :
+- **Ce qu'IL EST** : Un assistant d'infrastructure spécialisé, callable via MCP par ASK ou les grands agents payants :
   1. **Synthèse de logs d'erreur volumineux** : Réduire un stack trace de 5 000 lignes à un diagnostic de 5 lignes avant de l'injecter dans le prompt de Claude 3.7.
   2. **Résumé de diffs Git préliminaires** : Produire une synthèse rapide des changements pour la transmission de contexte entre deux agents.
   3. **Classification de sévérité des blocages** : Déterminer si une notification mobile urgente doit être levée.
@@ -277,7 +277,7 @@ Permettre au développeur de s'éloigner de sa station de travail tout en gardan
 
 ```
 ┌──────────────────────────────────────┐
-│  COCRUTV Mobile (Supervision)        │
+│  ASK Mobile (Supervision)        │
 │                                      │
 │  [●] Claude Pro    5h: 92% (reset 1h)│
 │  [●] Codex Plus    7d: 18%           │
@@ -285,7 +285,7 @@ Permettre au développeur de s'éloigner de sa station de travail tout en gardan
 │ ──────────────────────────────────── │
 │  AGENTS ACTIFS (2)                   │
 │  ▶ Claude Code: "Refactor auth"      │
-│    Workspace: COCRUTV · Lock: auth.ts│
+│    Workspace: ASK · Lock: auth.ts│
 │    Status: Running tests (Step 4/6)  │
 │                                      │
 │  ⏸ Codex CLI: "Add unit tests"       │
@@ -321,7 +321,7 @@ L'architecture technique est structurée en modules découplés, garantissant un
 
 ```
 ┌────────────────────────────────────────────────────────────────────────┐
-│                      ARCHITECTURE GLOBALE COCRUTV                      │
+│                      ARCHITECTURE GLOBALE ASK                      │
 │                                                                        │
 │   CLIENTS & INTERFACES                                                 │
 │   ┌────────────────────┐  ┌──────────────────┐  ┌──────────────────┐   │
@@ -331,7 +331,7 @@ L'architecture technique est structurée en modules découplés, garantissant un
 │             │                      │                     │             │
 │             ▼                      ▼                     ▼             │
 │   ┌────────────────────────────────────────────────────────────────┐   │
-│   │                     COCRUTV CORE DAEMON                        │   │
+│   │                     ASK CORE DAEMON                        │   │
 │   │                                                                │   │
 │   │  ┌──────────────────────┐  ┌────────────────────────────────┐  │   │
 │   │  │ Provider Engine      │  │ Agent & Session Coordinator    │  │   │
@@ -357,7 +357,7 @@ L'architecture technique est structurée en modules découplés, garantissant un
 ```
 
 ### Description des Composants Architecturaux
-1. **COCRUTV Core (Moteur / Démon)** :
+1. **ASK Core (Moteur / Démon)** :
    - Processus autonome ou intégré (in-process sous VS Code) orchestrant la collecte, le calcul des métriques et le maintien de la table des verrous.
    - Maintient un état immuable synchronisé entre les différents clients.
 2. **Provider Engine** :
@@ -366,7 +366,7 @@ L'architecture technique est structurée en modules découplés, garantissant un
 3. **Session Lock Engine** :
    - Gestionnaire d'exclusion mutuelle locale basé sur des fichiers de verrou atomiques ou des entrées SQLite horodatées avec détection d'interruption et debouncing 300–350 ms.
 4. **MCP Layer (Serveur & Client)** :
-   - Pont de communication standardisé permettant aux agents d'interroger COCRUTV et à COCRUTV d'interroger les outils externes.
+   - Pont de communication standardisé permettant aux agents d'interroger ASK et à ASK d'interroger les outils externes.
 5. **Kanban Sync Hub** :
    - Adaptateur de gestion de projet traduisant les états externes en contexte exploitable pour les agents.
 6. **Notification Dispatcher** :
@@ -380,8 +380,8 @@ La matrice de dépendance suivante assure une progression technique rigoureuse s
 
 ```mermaid
 graph TD
-    A["Fournisseurs de Quotas Consolidés (Existant)"] --> B["COCRUTV Core Daemon & CLI"]
-    B --> C["Serveur MCP COCRUTV"]
+    A["Fournisseurs de Quotas Consolidés (Existant)"] --> B["ASK Core Daemon & CLI"]
+    B --> C["Serveur MCP ASK"]
     B --> D["Moteur de Verrouillage & Anti-Collision"]
     C --> E["Coordination Multi-Agents (MCP Tools)"]
     D --> E
@@ -416,10 +416,10 @@ graph TD
 - [x] Panneau popover Webview interactif avec édition directe des mappings et préservation d'état.
 - [x] Suite de tests unitaires complète (45 tests automatisés) et conformité stricte TypeScript/ESLint.
 
-### Phase 2 : COCRUTV Core, CLI Unifié & Serveur MCP
+### Phase 2 : ASK Core, CLI Unifié & Serveur MCP
 - [ ] Extraction de la logique métier dans un package Core headless partageable entre l'extension et une CLI.
-- [ ] Développement d'un outil en ligne de commande (`cocrutv status`, `cocrutv locks`, `cocrutv watch`).
-- [ ] Implémentation du serveur MCP officiel COCRUTV exposant les quotas et les sessions actives aux agents.
+- [ ] Développement d'un outil en ligne de commande (`ASK status`, `ASK locks`, `ASK watch`).
+- [ ] Implémentation du serveur MCP officiel ASK exposant les quotas et les sessions actives aux agents.
 - [ ] Ajout du connecteur GitHub Copilot.
 
 ### Phase 3 : Anti-Collision, Verrouillage Automatique & Coordination
@@ -445,10 +445,10 @@ graph TD
 ## 8. Questions Techniques et Verrous à Résoudre
 
 1. **Sécurité et Transport Mobile ↔ PC Local** :
-   - *Problématique* : Comment relier l'application mobile Android au démon COCRUTV local sans contraindre l'utilisateur à ouvrir des ports sur sa box Internet ni dépendre d'un serveur tiers non sécurisé ?
+   - *Problématique* : Comment relier l'application mobile Android au démon ASK local sans contraindre l'utilisateur à ouvrir des ports sur sa box Internet ni dépendre d'un serveur tiers non sécurisé ?
    - *Pistes d'évaluation* : Réseau privé virtuel maillé type Tailscale / WireGuard, tunnel local WebRTC chiffré de bout en bout, ou pont de notification léger auto-hébergé type `ntfy.sh`.
 2. **Standardisation du Déclenchement de Verrou entre Outils Hétérogènes** :
-   - *Problématique* : Les agents CLI tiers (comme Claude Code) s'exécutent dans leur propre runtime et n'appellent pas nativement le serveur MCP COCRUTV sans y être explicitement instruits.
+   - *Problématique* : Les agents CLI tiers (comme Claude Code) s'exécutent dans leur propre runtime et n'appellent pas nativement le serveur MCP ASK sans y être explicitement instruits.
    - *Pistes d'évaluation* : Fournir une règle d'agent prédéfinie (rule / skill / instruction prompt) incitant l'agent à réserver ses fichiers via MCP, complétée par un système de surveillance du système de fichiers (File Watcher local sur le CWD) capable de détecter les modifications en vol et d'appliquer le debounce 300 ms de manière réactive.
 3. **Consistance du Stockage Hors Ligne et Conflits de Synchronisation** :
    - *Problématique* : En cas de coupure réseau ou de mobilité, comment réconcilier l'état des quotas et des tickets modifiés hors ligne ?
@@ -461,4 +461,4 @@ graph TD
 
 ## 9. Conclusion
 
-COCRUTV possède d'ores et déjà un socle technique solide, fiable et validé pour la collecte et l'affichage des quotas des principaux assistants du marché. En articulant ses évolutions futures autour du protocole **MCP**, du **verrouillage automatique de session**, de la **coordination multi-agents** et d'une **supervision mobile continue**, COCRUTV a vocation à devenir la plateforme de référence pour maîtriser, sécuriser et maximiser l'efficacité du développement assisté par intelligence artificielle.
+ASK possède d'ores et déjà un socle technique solide, fiable et validé pour la collecte et l'affichage des quotas des principaux assistants du marché. En articulant ses évolutions futures autour du protocole **MCP**, du **verrouillage automatique de session**, de la **coordination multi-agents** et d'une **supervision mobile continue**, ASK a vocation à devenir la plateforme de référence pour maîtriser, sécuriser et maximiser l'efficacité du développement assisté par intelligence artificielle.

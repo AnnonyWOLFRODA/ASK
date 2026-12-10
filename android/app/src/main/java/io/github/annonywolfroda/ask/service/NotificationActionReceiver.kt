@@ -1,13 +1,13 @@
-package com.cocrutv.mobile.service
+package io.github.annonywolfroda.ask.service
 
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import androidx.core.app.NotificationManagerCompat
-import com.cocrutv.mobile.data.CocrutvApiClient
-import com.cocrutv.mobile.data.ConfigPrefs
-import com.cocrutv.mobile.widget.AgentWidgetProvider
-import com.cocrutv.mobile.widget.QuotaWidgetProvider
+import io.github.annonywolfroda.ask.data.AskApiClient
+import io.github.annonywolfroda.ask.data.ConfigPrefs
+import io.github.annonywolfroda.ask.widget.AgentWidgetProvider
+import io.github.annonywolfroda.ask.widget.QuotaWidgetProvider
 import java.util.concurrent.Executors
 
 class NotificationActionReceiver : BroadcastReceiver() {
@@ -21,7 +21,7 @@ class NotificationActionReceiver : BroadcastReceiver() {
         }
 
         executor.execute {
-            val client = CocrutvApiClient(ConfigPrefs(context))
+            val client = AskApiClient(ConfigPrefs(context))
             try {
                 when (action) {
                     ACTION_APPROVE -> if (agentId.isNotBlank()) client.agentAction(agentId, "approve")
@@ -38,10 +38,10 @@ class NotificationActionReceiver : BroadcastReceiver() {
     }
 
     companion object {
-        const val ACTION_APPROVE = "com.cocrutv.mobile.ACTION_APPROVE"
-        const val ACTION_REJECT = "com.cocrutv.mobile.ACTION_REJECT"
-        const val ACTION_STOP_AGENT = "com.cocrutv.mobile.ACTION_STOP_AGENT"
-        const val ACTION_REFRESH = "com.cocrutv.mobile.ACTION_REFRESH"
+        const val ACTION_APPROVE = "io.github.annonywolfroda.ask.ACTION_APPROVE"
+        const val ACTION_REJECT = "io.github.annonywolfroda.ask.ACTION_REJECT"
+        const val ACTION_STOP_AGENT = "io.github.annonywolfroda.ask.ACTION_STOP_AGENT"
+        const val ACTION_REFRESH = "io.github.annonywolfroda.ask.ACTION_REFRESH"
         const val EXTRA_AGENT_ID = "agent_id"
         const val EXTRA_NOTIF_ID = "notif_id"
         private val executor = Executors.newSingleThreadExecutor()

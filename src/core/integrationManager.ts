@@ -5,7 +5,7 @@ import * as path from 'path';
 import { execFile, spawn } from 'child_process';
 import { resolveCodexBinary } from '../providers/codex';
 import { resolveAntigravityBinary } from '../providers/antigravity';
-import { askHomeDir } from './config';
+import { askHomeDir, stopLegacyDaemonIfRunning } from './config';
 import type { CocrutvCore } from './daemon';
 import { checkInstallationCompatibility, getStableBinDir } from './kitManager';
 
@@ -789,7 +789,12 @@ export async function startBackgroundDaemon(options: {
 	cliScriptPath?: string;
 	homeDir?: string;
 }): Promise<DaemonProcessStatus> {
-	const homeDir = options.homeDir || getCocrutvHomeDir();
+	const homeDir = options.homeDir || getAskHomeDir();
+	// Ensure no legacy ~/.cocrutv daemon continues running in parallel and emitting duplicate notifications
+	const defaultLegacyDir = path.resolve(path.join(os.homedir(), '.cocrutv'));
+	if (path.resolve(homeDir) !== defaultLegacyDir && !options.homeDir) {
+		stopLegacyDaemonIfRunning(defaultLegacyDir);
+	}
 	const existing = await getDaemonProcessStatus(options.host, options.port, homeDir);
 	if (existing.running && existing.healthy) {
 		return existing;

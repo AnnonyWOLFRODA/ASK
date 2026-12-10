@@ -2,7 +2,7 @@
   "name": "ask-agent-supervision-kernel",
   "displayName": "ASK — Agent Supervision Kernel",
   "description": "ASK (Agent Supervision Kernel): multi-provider agent orchestration (DAG missions, worktree isolation, qualification loops, hierarchical authorizations & notification profiles), AgentKit-compatible profiles & peer bus, verified quota tracking (Claude, Codex, Antigravity, Copilot, OpenCode, Direct APIs), atomic anti-collision locks, MCP server, Kanban sync & Android remote control",
-  "version": "4.0.1",
+  "version": "5.0.0",
   "bin": {
     "ask": "./dist/cli.js",
     "ask-mcp": "./dist/mcp-server.js"
@@ -407,7 +407,8 @@
     "test:unit": "npm run compile-tests && node --require ./scripts/test-vscode-preload.js --test out/test/*.test.js",
     "test:vscode": "npm run package && npm run compile-tests && node scripts/run-vscode-host-tests.js",
     "test": "npm run test:unit",
-    "vsix": "npm run package && npx --yes @vscode/vsce package --no-dependencies"
+    "vsix": "npm run package && npx --yes @vscode/vsce package --no-dependencies",
+    "cli-tarball": "npm run package && node scripts/package-cli-tarball.js"
   },
   "devDependencies": {
     "@types/mocha": "^10.0.10",

@@ -1,11 +1,11 @@
 <resources>
-    <color name="cocrutv_bg">#0F1117</color>
-    <color name="cocrutv_card">#1A1D27</color>
-    <color name="cocrutv_border">#2B3040</color>
-    <color name="cocrutv_text">#F1F5F9</color>
-    <color name="cocrutv_muted">#94A3B8</color>
-    <color name="cocrutv_accent">#38BDF8</color>
-    <color name="cocrutv_ok">#51CF66</color>
-    <color name="cocrutv_warn">#FFD93D</color>
-    <color name="cocrutv_err">#FF6B6B</color>
+    <color name="ask_bg">#0F1117</color>
+    <color name="ask_card">#1A1D27</color>
+    <color name="ask_border">#2B3040</color>
+    <color name="ask_text">#F1F5F9</color>
+    <color name="ask_muted">#94A3B8</color>
+    <color name="ask_accent">#38BDF8</color>
+    <color name="ask_ok">#51CF66</color>
+    <color name="ask_warn">#FFD93D</color>
+    <color name="ask_err">#FF6B6B</color>
 </resources>

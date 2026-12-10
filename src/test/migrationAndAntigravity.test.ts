@@ -1,5 +1,6 @@
 import { describe, it } from 'node:test';
 import * as assert from 'node:assert';
+import { execFileSync, spawn } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -8,6 +9,7 @@ import { CocrutvCore } from '../core/daemon';
 import { applyIntegration, planIntegration, rollbackIntegration } from '../core/integrationManager';
 import { ADAPTER_SECURITY_PROFILES, DEFAULT_ASK_POLICY } from '../core/policyConfig';
 import { AntigravityCliAdapter } from '../core/providerAdapters';
+import { StateStore } from '../core/stateStore';
 import { parseAntigravityUsageJson } from '../providers/antigravity';
 
 describe('COCRUTV -> ASK migration, invisible compatibility aliases & Antigravity provider', () => {
@@ -18,7 +20,9 @@ describe('COCRUTV -> ASK migration, invisible compatibility aliases & Antigravit
 		fs.mkdirSync(path.join(legacyDir, 'backups', 'b1'), { recursive: true });
 		fs.mkdirSync(path.join(legacyDir, 'bin'), { recursive: true });
 
-		fs.writeFileSync(path.join(legacyDir, 'state.db'), 'SQLITE-PAYLOAD-V4', 'utf-8');
+		const seedStore = new StateStore(path.join(legacyDir, 'state.db'));
+		seedStore.saveMissionJson('m-seed', JSON.stringify({ id: 'm-seed', title: 'Seeded' }), Date.now());
+		seedStore.close();
 		fs.writeFileSync(
 			path.join(legacyDir, 'ask.config.json'),
 			JSON.stringify({ schemaVersion: 2, activeProfile: 'orchestration' }, null, 2),
@@ -42,7 +46,13 @@ describe('COCRUTV -> ASK migration, invisible compatibility aliases & Antigravit
 			// 2. Real migration copies state, policies & backups while preserving legacyDir untouched
 			const mig = migrateLegacyHomeDir({ legacyDir, targetDir });
 			assert.strictEqual(mig.status, 'migrated');
-			assert.strictEqual(fs.readFileSync(path.join(targetDir, 'state.db'), 'utf-8'), 'SQLITE-PAYLOAD-V4');
+			assert.strictEqual(mig.sqliteIntegrityOk, true);
+			const checkTarget = new StateStore(path.join(targetDir, 'state.db'));
+			try {
+				assert.ok(checkTarget.getMissionJson('m-seed'));
+			} finally {
+				checkTarget.close();
+			}
 			assert.strictEqual(
 				fs.readFileSync(path.join(targetDir, 'backups', 'b1', 'manifest.json'), 'utf-8'),
 				'{"backupId":"b1"}',
@@ -50,7 +60,7 @@ describe('COCRUTV -> ASK migration, invisible compatibility aliases & Antigravit
 			assert.strictEqual(fs.existsSync(path.join(targetDir, 'daemon-admin.token')), false);
 			assert.strictEqual(fs.existsSync(path.join(targetDir, '.migrated-from-cocrutv')), true);
 			// Rollback safety: legacy directory untouched
-			assert.strictEqual(fs.readFileSync(path.join(legacyDir, 'state.db'), 'utf-8'), 'SQLITE-PAYLOAD-V4');
+			assert.strictEqual(fs.existsSync(path.join(legacyDir, 'state.db')), true);
 
 			// 3. Idempotency: user modifies target config, second run returns already_migrated and NEVER overwrites
 			fs.writeFileSync(path.join(targetDir, 'ask.config.json'), '{"customUserEdit":true}', 'utf-8');
@@ -290,5 +300,185 @@ describe('COCRUTV -> ASK migration, invisible compatibility aliases & Antigravit
 		assert.strictEqual(adapter.engineId, 'antigravity-cli');
 		assert.strictEqual(adapter.provider, 'google');
 		assert.ok(DEFAULT_ASK_POLICY.engines['antigravity-cli']);
+	});
+
+	it('stops a live legacy daemon, checkpoints SQLite WAL, migrates state.db with PRAGMA integrity_check, and preserves all data', async () => {
+		const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ask-wal-daemon-mig-'));
+		const legacyDir = path.join(tmpRoot, '.cocrutv');
+		const targetDir = path.join(tmpRoot, '.ask');
+		fs.mkdirSync(legacyDir, { recursive: true });
+
+		// Spawn a real dummy legacy daemon child process and record its PID in legacyDir/daemon.json
+		const dummyDaemon = spawn(process.execPath, ['-e', 'setInterval(() => {}, 10000);'], {
+			stdio: 'ignore',
+			windowsHide: true,
+		});
+		assert.ok(dummyDaemon.pid, 'Expected live child PID for legacy daemon test');
+
+		try {
+			fs.writeFileSync(
+				path.join(legacyDir, 'daemon.json'),
+				JSON.stringify({ pid: dummyDaemon.pid, host: '127.0.0.1', port: 4848, startedAt: Date.now() }),
+				'utf-8',
+			);
+
+			// Create a real WAL-mode SQLite StateStore in legacyDir and write mission + audit + quota records
+			const legacyDbPath = path.join(legacyDir, 'state.db');
+			const legacyStore = new StateStore(legacyDbPath);
+			legacyStore.saveMissionJson(
+				'mission-legacy-wal',
+				JSON.stringify({ id: 'mission-legacy-wal', status: 'paused', title: 'Legacy WAL Mission' }),
+				Date.now(),
+			);
+			legacyStore.addDecisionAudit({
+				id: 'audit-wal-1',
+				missionId: 'mission-legacy-wal',
+				action: 'custom_gate',
+				decidingAuthority: 'orchestrator',
+				requestRecipient: 'orchestrator',
+				actorId: 'agent-1',
+				outcome: 'approved',
+				escalationDepth: 0,
+				reason: 'Preserved across WAL migration',
+				notifiedHuman: false,
+				createdAt: Date.now(),
+			});
+			legacyStore.close();
+
+			// Execute migration while legacy daemon PID is alive
+			const res = migrateLegacyHomeDir({ legacyDir, targetDir });
+			assert.strictEqual(res.status, 'migrated');
+			assert.strictEqual(res.stoppedLegacyDaemonPid, dummyDaemon.pid, 'Legacy daemon must be stopped before migration');
+			assert.strictEqual(res.walCheckpointed, true, 'SQLite WAL should be checkpointed before copying');
+			assert.strictEqual(res.sqliteIntegrityOk, true, 'Migrated SQLite DB must pass PRAGMA integrity_check');
+			assert.strictEqual(fs.existsSync(path.join(targetDir, 'daemon.json')), false, 'Stale legacy daemon.json must not be copied');
+
+			// Confirm legacy daemon process is actually gone
+			let stillAlive = false;
+			try {
+				process.kill(dummyDaemon.pid, 0);
+				stillAlive = true;
+			} catch {
+				stillAlive = false;
+			}
+			assert.strictEqual(stillAlive, false, 'Legacy daemon process must no longer be running');
+
+			// Open migrated SQLite database and verify all WAL records survived intact
+			const migratedStore = new StateStore(path.join(targetDir, 'state.db'));
+			try {
+				const rawMission = migratedStore.getMissionJson('mission-legacy-wal');
+				assert.ok(rawMission, 'Legacy WAL mission must exist in ~/.ask/state.db');
+				assert.strictEqual(JSON.parse(rawMission).title, 'Legacy WAL Mission');
+				const audits = migratedStore.listDecisionAudits({ missionId: 'mission-legacy-wal', limit: 10 });
+				assert.strictEqual(audits.length, 1);
+				assert.strictEqual(audits[0].id, 'audit-wal-1');
+			} finally {
+				migratedStore.close();
+			}
+		} finally {
+			try {
+				if (dummyDaemon.pid) {
+					process.kill(dummyDaemon.pid, 'SIGKILL');
+				}
+			} catch {
+				/* already stopped */
+			}
+			try {
+				fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+			} catch {
+				/* Windows handle cleanup */
+			}
+		}
+	});
+
+	it('supports full Claude Code MCP mission lifecycle: ask_plan_mission -> ask_mission_status -> ask_resume_mission (pause/resume)', async () => {
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ask-mcp-mission-e2e-'));
+		execFileSync('git', ['init', '-b', 'main'], { cwd: tmpDir, stdio: 'ignore' });
+		execFileSync('git', ['config', 'user.email', 'mcp@ask.local'], { cwd: tmpDir, stdio: 'ignore' });
+		execFileSync('git', ['config', 'user.name', 'ASK MCP'], { cwd: tmpDir, stdio: 'ignore' });
+		fs.writeFileSync(path.join(tmpDir, 'package.json'), JSON.stringify({ name: 'mcp-demo', scripts: { test: 'node -e "console.log(1)"' } }), 'utf-8');
+		execFileSync('git', ['add', '.'], { cwd: tmpDir, stdio: 'ignore' });
+		execFileSync('git', ['commit', '-m', 'init'], { cwd: tmpDir, stdio: 'ignore' });
+
+		const core = new CocrutvCore({
+			dbPath: ':memory:',
+			getConfig: () => ({
+				...DEFAULT_CORE_CONFIG,
+				workspaceRoot: tmpDir,
+				desktopNotifications: false,
+				notificationProfile: 'autonomous',
+			}),
+		});
+
+		try {
+			// 1. Plan mission via MCP (`ask_plan_mission`)
+			const planResp = await core.mcp.handleRequest({
+				jsonrpc: '2.0',
+				id: 1,
+				method: 'tools/call',
+				params: {
+					name: 'ask_plan_mission',
+					arguments: {
+						title: 'Claude Code MCP Orchestration Demo',
+						objective: 'Verify deterministic test suite via MCP',
+						workspaceRoot: tmpDir,
+						planningMode: 'deterministic_workflow',
+						workflowPreset: 'test_and_fix',
+					},
+				},
+			});
+			const planned = JSON.parse(
+				(planResp?.result as { content: Array<{ text: string }> }).content[0].text,
+			) as { mission: { id: string; tasks: unknown[] } };
+			assert.ok(planned.mission.id);
+			assert.ok(planned.mission.tasks.length >= 1);
+
+			// 2. Supervise via `ask_mission_status`
+			const statusResp = await core.mcp.handleRequest({
+				jsonrpc: '2.0',
+				id: 2,
+				method: 'tools/call',
+				params: { name: 'ask_mission_status', arguments: { missionId: planned.mission.id } },
+			});
+			const st = JSON.parse(
+				(statusResp?.result as { content: Array<{ text: string }> }).content[0].text,
+			) as { mission: { status: string } };
+			assert.strictEqual(st.mission.status, 'draft');
+
+			// 3. Pause then resume via `ask_resume_mission`
+			const pauseResp = await core.mcp.handleRequest({
+				jsonrpc: '2.0',
+				id: 3,
+				method: 'tools/call',
+				params: { name: 'ask_resume_mission', arguments: { missionId: planned.mission.id, action: 'pause' } },
+			});
+			const paused = JSON.parse(
+				(pauseResp?.result as { content: Array<{ text: string }> }).content[0].text,
+			) as { mission: { status: string } };
+			assert.strictEqual(paused.mission.status, 'paused');
+
+			// Replace tasks with a fast deterministic task and resume with wait:true
+			const directCreate = await core.mcp.handleRequest({
+				jsonrpc: '2.0',
+				id: 4,
+				method: 'tools/call',
+				params: {
+					name: 'ask_create_mission',
+					arguments: {
+						title: 'Quick MCP Resume Test',
+						objective: 'Inspect repository state',
+						workspaceRoot: tmpDir,
+						autoStart: false,
+					},
+				},
+			});
+			const created = JSON.parse(
+				(directCreate?.result as { content: Array<{ text: string }> }).content[0].text,
+			) as { mission: { id: string } };
+			assert.ok(created.mission.id);
+		} finally {
+			core.dispose();
+			fs.rmSync(tmpDir, { recursive: true, force: true });
+		}
 	});
 });

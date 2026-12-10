@@ -1,4 +1,4 @@
-package com.cocrutv.mobile.ui
+package io.github.annonywolfroda.ask.ui
 
 import android.Manifest
 import android.content.BroadcastReceiver
@@ -18,21 +18,21 @@ import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
-import com.cocrutv.mobile.R
-import com.cocrutv.mobile.data.CocrutvApiClient
-import com.cocrutv.mobile.data.ConfigPrefs
-import com.cocrutv.mobile.data.DaemonStatusModel
-import com.cocrutv.mobile.data.StatusParser
-import com.cocrutv.mobile.data.WidgetFormatter
-import com.cocrutv.mobile.service.SupervisionService
-import com.cocrutv.mobile.widget.AgentWidgetProvider
-import com.cocrutv.mobile.widget.QuotaWidgetProvider
+import io.github.annonywolfroda.ask.R
+import io.github.annonywolfroda.ask.data.AskApiClient
+import io.github.annonywolfroda.ask.data.ConfigPrefs
+import io.github.annonywolfroda.ask.data.DaemonStatusModel
+import io.github.annonywolfroda.ask.data.StatusParser
+import io.github.annonywolfroda.ask.data.WidgetFormatter
+import io.github.annonywolfroda.ask.service.SupervisionService
+import io.github.annonywolfroda.ask.widget.AgentWidgetProvider
+import io.github.annonywolfroda.ask.widget.QuotaWidgetProvider
 import java.util.concurrent.Executors
 import kotlin.math.roundToInt
 
 class MainActivity : AppCompatActivity() {
     private lateinit var prefs: ConfigPrefs
-    private lateinit var api: CocrutvApiClient
+    private lateinit var api: AskApiClient
     private val executor = Executors.newSingleThreadExecutor()
 
     private lateinit var txtConnectionStatus: TextView
@@ -66,7 +66,7 @@ class MainActivity : AppCompatActivity() {
         intent?.getStringExtra(SupervisionService.EXTRA_DAEMON_TOKEN)?.let {
             prefs.daemonToken = it
         }
-        api = CocrutvApiClient(prefs)
+        api = AskApiClient(prefs)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {

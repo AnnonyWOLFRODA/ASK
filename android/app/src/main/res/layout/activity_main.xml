@@ -2,7 +2,7 @@
 <ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="@color/cocrutv_bg"
+    android:background="@color/ask_bg"
     android:padding="16dp">
 
     <LinearLayout
@@ -14,7 +14,7 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:text="ASK Mobile"
-            android:textColor="@color/cocrutv_text"
+            android:textColor="@color/ask_text"
             android:textSize="22sp"
             android:textStyle="bold" />
 
@@ -24,7 +24,7 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="4dp"
             android:text="Connecting to ASK Control Plane Daemon..."
-            android:textColor="@color/cocrutv_muted"
+            android:textColor="@color/ask_muted"
             android:textSize="12sp" />
 
         <LinearLayout
@@ -41,8 +41,8 @@
                 android:layout_height="wrap_content"
                 android:hint="Daemon URL (e.g. http://100.x.x.x:4848)"
                 android:inputType="textUri"
-                android:textColor="@color/cocrutv_text"
-                android:textColorHint="@color/cocrutv_muted"
+                android:textColor="@color/ask_text"
+                android:textColorHint="@color/ask_muted"
                 android:textSize="13sp" />
 
             <EditText
@@ -52,8 +52,8 @@
                 android:layout_marginTop="6dp"
                 android:hint="Optional Bearer Token"
                 android:inputType="textPassword"
-                android:textColor="@color/cocrutv_text"
-                android:textColorHint="@color/cocrutv_muted"
+                android:textColor="@color/ask_text"
+                android:textColorHint="@color/ask_muted"
                 android:textSize="13sp" />
 
             <LinearLayout
@@ -84,7 +84,7 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="16dp"
             android:text="QUOTAS &amp; PROVIDERS"
-            android:textColor="@color/cocrutv_accent"
+            android:textColor="@color/ask_accent"
             android:textSize="11sp"
             android:textStyle="bold" />
 
@@ -101,7 +101,7 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="16dp"
             android:text="ACTIVE AGENTS"
-            android:textColor="@color/cocrutv_accent"
+            android:textColor="@color/ask_accent"
             android:textSize="11sp"
             android:textStyle="bold" />
 
@@ -118,7 +118,7 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="16dp"
             android:text="SESSION LOCKS"
-            android:textColor="@color/cocrutv_accent"
+            android:textColor="@color/ask_accent"
             android:textSize="11sp"
             android:textStyle="bold" />
 
@@ -135,7 +135,7 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="16dp"
             android:text="KANBAN BOARD"
-            android:textColor="@color/cocrutv_accent"
+            android:textColor="@color/ask_accent"
             android:textSize="11sp"
             android:textStyle="bold" />
 
@@ -151,7 +151,7 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="16dp"
             android:text="NOTIFICATIONS"
-            android:textColor="@color/cocrutv_accent"
+            android:textColor="@color/ask_accent"
             android:textSize="11sp"
             android:textStyle="bold" />
 

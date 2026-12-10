@@ -1,4 +1,4 @@
-package com.cocrutv.mobile.widget
+package io.github.annonywolfroda.ask.widget
 
 import android.app.PendingIntent
 import android.appwidget.AppWidgetManager
@@ -7,13 +7,13 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.widget.RemoteViews
-import com.cocrutv.mobile.R
-import com.cocrutv.mobile.data.CocrutvApiClient
-import com.cocrutv.mobile.data.ConfigPrefs
-import com.cocrutv.mobile.data.StatusParser
-import com.cocrutv.mobile.data.WidgetFormatter
-import com.cocrutv.mobile.service.NotificationActionReceiver
-import com.cocrutv.mobile.ui.MainActivity
+import io.github.annonywolfroda.ask.R
+import io.github.annonywolfroda.ask.data.AskApiClient
+import io.github.annonywolfroda.ask.data.ConfigPrefs
+import io.github.annonywolfroda.ask.data.StatusParser
+import io.github.annonywolfroda.ask.data.WidgetFormatter
+import io.github.annonywolfroda.ask.service.NotificationActionReceiver
+import io.github.annonywolfroda.ask.ui.MainActivity
 import java.util.concurrent.Executors
 
 class AgentWidgetProvider : AppWidgetProvider() {
@@ -26,7 +26,7 @@ class AgentWidgetProvider : AppWidgetProvider() {
         if (intent.action == QuotaWidgetProvider.ACTION_WIDGET_REFRESH) {
             executor.execute {
                 try {
-                    CocrutvApiClient(ConfigPrefs(context)).fetchStatus()
+                    AskApiClient(ConfigPrefs(context)).fetchStatus()
                 } catch (_: Exception) {
                 }
                 refreshAll(context)

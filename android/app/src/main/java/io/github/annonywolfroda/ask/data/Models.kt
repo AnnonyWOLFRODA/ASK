@@ -1,4 +1,4 @@
-package com.cocrutv.mobile.data
+package io.github.annonywolfroda.ask.data
 
 import org.json.JSONArray
 import org.json.JSONObject
@@ -109,7 +109,7 @@ object StatusParser {
         val notifications = parseNotifications(root.optJSONArray("notifications"))
 
         return DaemonStatusModel(
-            version = root.optString("version", "3.1.0"),
+            version = root.optString("version", "5.0.0"),
             timestamp = root.optString("timestamp", ""),
             aggregatePercent = aggPct,
             providers = providers,

@@ -4,15 +4,15 @@ plugins {
 }
 
 android {
-    namespace = "com.cocrutv.mobile"
+    namespace = "io.github.annonywolfroda.ask"
     compileSdk = 36
 
     defaultConfig {
-        applicationId = "com.cocrutv.mobile"
+        applicationId = "io.github.annonywolfroda.ask"
         minSdk = 26
         targetSdk = 36
-        versionCode = 1
-        versionName = "3.1.0"
+        versionCode = 2
+        versionName = "5.0.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

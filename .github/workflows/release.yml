@@ -53,14 +53,17 @@ jobs:
             exit 1
           fi
 
-      - name: Package .vsix
-        run: npx --yes @vscode/vsce package --no-dependencies --out "ask-agent-supervision-kernel-${VERSION}.vsix"
-
-      - name: Verify .vsix integrity & SHA-256
+      - name: Package .vsix and standalone CLI tarball
         run: |
-          ls -lh "ask-agent-supervision-kernel-${VERSION}.vsix"
+          npx --yes @vscode/vsce package --no-dependencies --out "ask-agent-supervision-kernel-${VERSION}.vsix"
+          node scripts/package-cli-tarball.js
+
+      - name: Verify artifacts integrity & SHA-256
+        run: |
+          ls -lh "ask-agent-supervision-kernel-${VERSION}.vsix" "ask-cli-${VERSION}.tar.gz"
           sha256sum "ask-agent-supervision-kernel-${VERSION}.vsix" > "ask-agent-supervision-kernel-${VERSION}.vsix.sha256"
           cat "ask-agent-supervision-kernel-${VERSION}.vsix.sha256"
+          cat "ask-cli-${VERSION}.tar.gz.sha256"
 
       - name: Extract release notes from CHANGELOG
         run: |
@@ -87,6 +90,8 @@ jobs:
           gh release create "$GITHUB_REF_NAME" \
             "ask-agent-supervision-kernel-${VERSION}.vsix" \
             "ask-agent-supervision-kernel-${VERSION}.vsix.sha256" \
+            "ask-cli-${VERSION}.tar.gz" \
+            "ask-cli-${VERSION}.tar.gz.sha256" \
             --title "ASK $GITHUB_REF_NAME" \
             --notes-file release-notes.md \
             --verify-tag $PRERELEASE
@@ -104,7 +109,8 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: vsix
+          name: release-artifacts
           path: |
             *.vsix
-            *.vsix.sha256
+            *.tar.gz
+            *.sha256

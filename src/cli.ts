@@ -1117,6 +1117,12 @@ export async function runCli(argv: string[], opts: { stdinText?: string } = {}):
 				console.log(`ASK Home Migration (${res.status})`);
 				console.log(`  Source: ${res.sourceDir}`);
 				console.log(`  Target: ${res.targetDir}`);
+				if (res.stoppedLegacyDaemonPid) {
+					console.log(`  Stopped legacy daemon PID: ${res.stoppedLegacyDaemonPid}`);
+				}
+				if (res.walCheckpointed !== undefined) {
+					console.log(`  SQLite WAL checkpointed: ${res.walCheckpointed} | Integrity check: ${String(res.sqliteIntegrityOk ?? 'skipped')}`);
+				}
 				if (res.copiedFiles.length > 0) {
 					console.log(`  Copied: ${res.copiedFiles.join(', ')}`);
 				}

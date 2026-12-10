@@ -1,7 +1,7 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { cocrutvHomeDir, redactSecrets } from './config';
+import { askHomeDir, redactSecrets } from './config';
 
 /**
  * Explicit 7-axis taxonomy required for multi-provider orchestration:
@@ -714,7 +714,7 @@ export const DEFAULT_ASK_POLICY: AskPolicyConfig = {
 	},
 };
 
-export function globalPolicyConfigPath(homeDir = cocrutvHomeDir()): string {
+export function globalPolicyConfigPath(homeDir = askHomeDir()): string {
 	return path.join(homeDir, 'ask.config.json');
 }
 
@@ -723,9 +723,18 @@ export function projectPolicyConfigPath(workspaceRoot: string): string {
 	if (fs.existsSync(dotAsk)) {
 		return dotAsk;
 	}
+	const dotAskNamed = path.join(workspaceRoot, '.ask', 'ask.config.json');
+	if (fs.existsSync(dotAskNamed)) {
+		return dotAskNamed;
+	}
 	const rootFile = path.join(workspaceRoot, 'ask.config.json');
 	if (fs.existsSync(rootFile)) {
 		return rootFile;
+	}
+	// Silent compatibility fallback for legacy project policies
+	const legacyDot = path.join(workspaceRoot, '.cocrutv', 'ask.config.json');
+	if (fs.existsSync(legacyDot)) {
+		return legacyDot;
 	}
 	return dotAsk;
 }

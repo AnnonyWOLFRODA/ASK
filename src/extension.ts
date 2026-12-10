@@ -113,7 +113,7 @@ function collectAvailableModels(combined: CombinedState): PanelAvailableModel[] 
 
 export function activate(context: vscode.ExtensionContext) {
 	const version =
-		(context.extension?.packageJSON?.version as string | undefined) ?? '4.0.1';
+		(context.extension?.packageJSON?.version as string | undefined) ?? '5.0.0';
 
 	function getMappings(): CombinedState['modelMappings'] {
 		const fromGlobal =

@@ -1,7 +1,7 @@
-package com.cocrutv.mobile
+package io.github.annonywolfroda.ask
 
-import com.cocrutv.mobile.data.StatusParser
-import com.cocrutv.mobile.data.WidgetFormatter
+import io.github.annonywolfroda.ask.data.StatusParser
+import io.github.annonywolfroda.ask.data.WidgetFormatter
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
@@ -12,7 +12,7 @@ class ModelsParserTest {
     fun parsesDaemonStatusAndFormatsWidgets() {
         val sampleJson = """
             {
-              "version": "3.1.0",
+              "version": "5.0.0",
               "timestamp": "2026-11-15T12:00:00.000Z",
               "aggregate": { "mode": "average", "percent": 65.0 },
               "providers": [
@@ -78,7 +78,7 @@ class ModelsParserTest {
         """.trimIndent()
 
         val parsed = StatusParser.parseDaemonStatus(sampleJson)
-        assertEquals("3.1.0", parsed.version)
+        assertEquals("5.0.0", parsed.version)
         assertEquals(65.0, parsed.aggregatePercent!!, 0.01)
         assertEquals(1, parsed.providers.size)
         assertEquals("Max", parsed.providers[0].plan)

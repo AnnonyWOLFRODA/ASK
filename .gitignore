@@ -1,6 +1,9 @@
 node_modules/
 dist/
 *.vsix
+*.tar.gz
+*.apk
+*.sha256
 .vscode-test/
 out/
 *.js.map

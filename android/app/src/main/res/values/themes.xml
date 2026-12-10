@@ -1,7 +1,7 @@
 <resources>
-    <style name="Theme.CocrutvMobile" parent="Theme.Material3.DayNight.NoActionBar">
-        <item name="android:windowBackground">@color/cocrutv_bg</item>
-        <item name="android:statusBarColor">@color/cocrutv_bg</item>
-        <item name="colorPrimary">@color/cocrutv_accent</item>
+    <style name="Theme.AskMobile" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="android:windowBackground">@color/ask_bg</item>
+        <item name="android:statusBarColor">@color/ask_bg</item>
+        <item name="colorPrimary">@color/ask_accent</item>
     </style>
 </resources>

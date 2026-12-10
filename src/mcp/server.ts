@@ -245,6 +245,37 @@ export const ASK_MCP_TOOLS: McpToolDefinition[] = [
 		},
 	},
 	{
+		name: 'ask_plan_mission',
+		description:
+			'Inspects a workspace and builds a persistent multi-agent task DAG using either deterministic workflows or the configured LLM orchestrator.',
+		inputSchema: {
+			type: 'object',
+			required: ['objective'],
+			properties: {
+				title: { type: 'string' },
+				objective: { type: 'string' },
+				workspaceRoot: { type: 'string' },
+				planningMode: { type: 'string', enum: ['deterministic_workflow', 'llm_assisted'] },
+				workflowPreset: { type: 'string', enum: ['implement_and_audit', 'contract_fanout', 'test_and_fix'] },
+				autoStart: { type: 'boolean' },
+			},
+		},
+	},
+	{
+		name: 'ask_resume_mission',
+		description:
+			'Starts, resumes (without re-running completed tasks), pauses, or cancels an existing orchestrated mission.',
+		inputSchema: {
+			type: 'object',
+			required: ['missionId'],
+			properties: {
+				missionId: { type: 'string' },
+				action: { type: 'string', enum: ['resume', 'pause', 'cancel'] },
+				wait: { type: 'boolean', description: 'Wait for execution cycle completion when resuming (default false)' },
+			},
+		},
+	},
+	{
 		name: 'ask_list_peers',
 		description:
 			'Lists registered agent peers with Git worktree/branch metadata and declared roles (declarations are not authority).',
@@ -812,6 +843,51 @@ export class McpServer {
 					void this.core.orchestrator.runMission(mission.id).catch(() => {});
 				}
 				return { mission };
+			}
+
+			case 'ask_plan_mission': {
+				const objective = String(args.objective ?? '').trim();
+				if (!objective) {
+					throw new Error('objective is required');
+				}
+				const planned = await this.core.orchestrator.planMissionWithOrchestrator({
+					title: args.title ? String(args.title) : undefined,
+					objective,
+					workspaceRoot: args.workspaceRoot
+						? String(args.workspaceRoot)
+						: this.core.getConfig().workspaceRoot,
+					planningMode:
+						args.planningMode === 'llm_assisted' ? 'llm_assisted' : 'deterministic_workflow',
+					workflowPreset: args.workflowPreset ? (String(args.workflowPreset) as never) : undefined,
+				});
+				if (args.autoStart === true) {
+					void this.core.orchestrator.runMission(planned.mission.id).catch(() => {});
+				}
+				return planned;
+			}
+
+			case 'ask_resume_mission': {
+				const missionId = String(args.missionId ?? '').trim();
+				if (!missionId) {
+					throw new Error('missionId is required');
+				}
+				const action = args.action ? String(args.action) : 'resume';
+				if (action === 'pause') {
+					return { mission: this.core.orchestrator.pauseMission(missionId) };
+				}
+				if (action === 'cancel') {
+					return { mission: this.core.orchestrator.cancelMission(missionId) };
+				}
+				if (args.wait === true) {
+					const mission = await this.core.orchestrator.runMission(missionId);
+					return { mission };
+				}
+				const current = this.core.orchestrator.getMission(missionId);
+				if (!current) {
+					throw new Error(`Mission '${missionId}' not found`);
+				}
+				void this.core.orchestrator.runMission(missionId).catch(() => {});
+				return { started: true, mission: current };
 			}
 
 			case 'ask_list_peers':
