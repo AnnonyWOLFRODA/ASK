@@ -2,9 +2,10 @@
 .SYNOPSIS
     Unified reproducible installer, updater, and uninstaller for ASK (Agent Supervision Kernel) on Windows.
 .DESCRIPTION
-    Builds (when running from source), installs or updates stable CLI/MCP launchers under ~/.cocrutv/bin
-    (preserving user state, history, and configs), optionally installs the packaged VS Code .vsix extension,
-    optionally syncs a generic or external AgentKit profile, and runs ASK diagnostics (doctor).
+    Builds (when running from source), installs or updates stable CLI/MCP launchers under ~/.ask/bin
+    (safely migrating legacy ~/.cocrutv data while preserving user state, history, and configs), optionally
+    installs the packaged VS Code .vsix extension (removing any legacy extension ID first), optionally syncs
+    a generic or external AgentKit profile, and runs ASK diagnostics (doctor).
 .EXAMPLE
     .\scripts\install-ask.ps1
     .\scripts\install-ask.ps1 -Update -InstallVsix
@@ -42,7 +43,7 @@ Write-Host "[ASK] Windows Runtime | Node $NodeVer | Repo: $RepoRoot" -Foreground
 
 if ($Uninstall) {
     if (-not (Test-Path $DistCli)) {
-        throw "dist/cli.js not found. Build first or remove ~/.cocrutv/bin manually."
+        throw "dist/cli.js not found. Build first or remove ~/.ask/bin manually."
     }
     $ArgsList = @($DistCli, "uninstall")
     if ($PurgeData) { $ArgsList += "--purge-data" }
@@ -93,7 +94,7 @@ if ($AddToUserPath) {
 
 if ($InstallVsix) {
     if (-not $VsixPath) {
-        $LatestVsix = Get-ChildItem -Path $RepoRoot -Filter "claude-opencode-usage-tracker-*.vsix" |
+        $LatestVsix = Get-ChildItem -Path $RepoRoot -Filter "ask-agent-supervision-kernel-*.vsix" |
             Sort-Object LastWriteTime -Descending | Select-Object -First 1
         if (-not $LatestVsix) {
             Push-Location $RepoRoot
@@ -103,12 +104,18 @@ if ($InstallVsix) {
             } finally {
                 Pop-Location
             }
-            $LatestVsix = Get-ChildItem -Path $RepoRoot -Filter "claude-opencode-usage-tracker-*.vsix" |
+            $LatestVsix = Get-ChildItem -Path $RepoRoot -Filter "ask-agent-supervision-kernel-*.vsix" |
                 Sort-Object LastWriteTime -Descending | Select-Object -First 1
         }
         if ($LatestVsix) { $VsixPath = $LatestVsix.FullName }
     }
     if ($VsixPath -and (Test-Path $VsixPath) -and (Get-Command "code" -ErrorAction SilentlyContinue)) {
+        # Uninstall legacy pre-rename extension ID if present so there are no duplicate status-bar items
+        $InstalledExts = (& code --list-extensions 2>$null)
+        if ($InstalledExts -contains "ProjetResurgence.claude-opencode-usage-tracker") {
+            Write-Host "[ASK] Removing legacy VS Code extension ID (ProjetResurgence.claude-opencode-usage-tracker)..." -ForegroundColor Yellow
+            & code --uninstall-extension ProjetResurgence.claude-opencode-usage-tracker | Out-Null
+        }
         Write-Host "[ASK] Installing VS Code extension from $VsixPath..." -ForegroundColor Yellow
         & code --install-extension $VsixPath --force
     } else {

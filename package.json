@@ -1,15 +1,13 @@
 {
-  "name": "claude-opencode-usage-tracker",
-  "displayName": "ASK — Agent Supervision Kernel (COCRUTV)",
-  "description": "ASK (Agent Supervision Kernel): multi-provider agent orchestration (DAG missions, worktree isolation, qualification loops, human arbitration), AgentKit-compatible profiles & peer bus, verified quota tracking, atomic anti-collision locks, MCP server, Kanban sync & Android remote control",
+  "name": "ask-agent-supervision-kernel",
+  "displayName": "ASK — Agent Supervision Kernel",
+  "description": "ASK (Agent Supervision Kernel): multi-provider agent orchestration (DAG missions, worktree isolation, qualification loops, hierarchical authorizations & notification profiles), AgentKit-compatible profiles & peer bus, verified quota tracking (Claude, Codex, Antigravity, Copilot, OpenCode, Direct APIs), atomic anti-collision locks, MCP server, Kanban sync & Android remote control",
   "version": "4.0.1",
   "bin": {
     "ask": "./dist/cli.js",
-    "ask-mcp": "./dist/mcp-server.js",
-    "cocrutv": "./dist/cli.js",
-    "cocrutv-mcp": "./dist/mcp-server.js"
+    "ask-mcp": "./dist/mcp-server.js"
   },
-  "publisher": "ProjetResurgence",
+  "publisher": "annonywolfroda",
   "icon": "resources/icon.png",
   "license": "MIT",
   "engines": {
@@ -25,150 +23,174 @@
   "contributes": {
     "commands": [
       {
-        "command": "claude-usage-monitor.showPopup",
+        "command": "ask.showPopup",
         "title": "ASK: Open Agent Supervision Kernel"
       },
       {
-        "command": "claude-usage-monitor.refresh",
+        "command": "ask.refresh",
         "title": "ASK: Refresh Quotas & Agents"
       },
       {
-        "command": "claude-usage-monitor.toggleProviders",
+        "command": "ask.toggleProviders",
         "title": "ASK: Enable / Disable Providers"
       },
       {
-        "command": "claude-usage-monitor.editMappings",
+        "command": "ask.editMappings",
         "title": "ASK: Edit Model Mappings"
       },
       {
-        "command": "claude-usage-monitor.openSettings",
+        "command": "ask.openSettings",
         "title": "ASK: Open Settings"
       },
       {
-        "command": "claude-usage-monitor.releaseAllLocks",
+        "command": "ask.releaseAllLocks",
         "title": "ASK: Release All Locks"
       },
       {
-        "command": "claude-usage-monitor.syncKanban",
+        "command": "ask.syncKanban",
         "title": "ASK: Sync Kanban Board"
       },
       {
-        "command": "claude-usage-monitor.copyMcpConfig",
+        "command": "ask.copyMcpConfig",
         "title": "ASK: Copy MCP Server Config"
       },
       {
-        "command": "claude-usage-monitor.startDaemon",
+        "command": "ask.startDaemon",
         "title": "ASK: Start / Inspect Core Daemon"
       },
       {
-        "command": "claude-usage-monitor.runDoctor",
+        "command": "ask.runDoctor",
         "title": "ASK: Run Diagnostics (Doctor)"
       },
       {
-        "command": "claude-usage-monitor.configureIntegration",
+        "command": "ask.configureIntegration",
         "title": "ASK: Configure Claude Code & Codex Hooks"
       },
       {
-        "command": "claude-usage-monitor.createMission",
+        "command": "ask.createMission",
         "title": "ASK: New Orchestrated Mission"
       },
       {
-        "command": "claude-usage-monitor.selectProfile",
+        "command": "ask.selectProfile",
         "title": "ASK: Select & Sync Project Profile"
+      },
+      {
+        "command": "ask.setNotificationProfile",
+        "title": "ASK: Set Notification Profile (Autonomous / Balanced / Debug)"
       }
     ],
     "configuration": {
       "title": "ASK — Agent Supervision Kernel",
       "properties": {
-        "claude-usage-monitor.providers.claude.enabled": {
+        "ask.providers.claude.enabled": {
           "type": "boolean",
           "default": true,
           "description": "Count Claude Pro/Max usage in the status bar total. Detected from ~/.claude/.credentials.json (or the macOS Keychain)."
         },
-        "claude-usage-monitor.providers.codex.enabled": {
+        "ask.providers.codex.enabled": {
           "type": "boolean",
           "default": true,
           "description": "Count OpenAI Codex usage in the status bar total. Detected from the codex binary plus ~/.codex/auth.json."
         },
-        "claude-usage-monitor.providers.routatic.enabled": {
+        "ask.providers.antigravity.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Count Google Antigravity CLI (agy) verified usage in the status bar total via official `agy usage --json`."
+        },
+        "ask.providers.routatic.enabled": {
           "type": "boolean",
           "default": true,
           "description": "Count OpenCode Go usage via routatic-proxy in the status bar total. Detected from the routatic-proxy SQLite database."
         },
-        "claude-usage-monitor.providers.copilot.enabled": {
+        "ask.providers.copilot.enabled": {
           "type": "boolean",
           "default": true,
           "description": "Count GitHub Copilot usage in the status bar total. Uses VS Code GitHub authentication, gh CLI hosts.yml, or copilotToken."
         },
-        "claude-usage-monitor.providers.direct.enabled": {
+        "ask.providers.direct.enabled": {
           "type": "boolean",
           "default": true,
           "description": "Count Direct API providers (DeepSeek, Kimi, MiniMax, GLM, Qwen) when API keys are configured."
         },
-        "claude-usage-monitor.copilotToken": {
+        "ask.copilotToken": {
           "type": "string",
           "default": "",
           "description": "Optional GitHub Copilot token override. Leave blank to auto-detect from VS Code GitHub session or gh CLI."
         },
-        "claude-usage-monitor.directApis.deepseekKey": {
+        "ask.directApis.deepseekKey": {
           "type": "string",
           "default": "",
           "description": "Optional DeepSeek API key (or set DEEPSEEK_API_KEY)."
         },
-        "claude-usage-monitor.directApis.kimiKey": {
+        "ask.directApis.kimiKey": {
           "type": "string",
           "default": "",
           "description": "Optional Kimi / Moonshot API key (or set MOONSHOT_API_KEY)."
         },
-        "claude-usage-monitor.directApis.minimaxKey": {
+        "ask.directApis.minimaxKey": {
           "type": "string",
           "default": "",
           "description": "Optional MiniMax API key (or set MINIMAX_API_KEY)."
         },
-        "claude-usage-monitor.directApis.glmKey": {
+        "ask.directApis.glmKey": {
           "type": "string",
           "default": "",
           "description": "Optional GLM / Zhipu API key (or set GLM_API_KEY)."
         },
-        "claude-usage-monitor.directApis.qwenKey": {
+        "ask.directApis.qwenKey": {
           "type": "string",
           "default": "",
           "description": "Optional Qwen / DashScope API key (or set DASHSCOPE_API_KEY)."
         },
-        "claude-usage-monitor.directApis.budgetUsd": {
+        "ask.directApis.budgetUsd": {
           "type": "number",
           "default": 20,
           "minimum": 1,
           "description": "Monthly budget reference (USD) for direct API providers."
         },
-        "claude-usage-monitor.daemon.enabled": {
+        "ask.daemon.enabled": {
           "type": "boolean",
           "default": true,
-          "description": "Start the local COCRUTV Core HTTP/SSE Daemon when VS Code opens (required for Android mobile app and widgets)."
+          "description": "Start the local ASK Core HTTP/SSE Daemon when VS Code opens (required for detached missions, CLI, MCP, and Android remote control)."
         },
-        "claude-usage-monitor.daemon.host": {
+        "ask.daemon.host": {
           "type": "string",
           "default": "127.0.0.1",
-          "description": "Bind host for the COCRUTV Core Daemon (use 0.0.0.0 or Tailscale IP for mobile device access)."
+          "description": "Bind host for the ASK Core Daemon (use 0.0.0.0 or Tailscale IP with a token for mobile device access)."
         },
-        "claude-usage-monitor.daemon.port": {
+        "ask.daemon.port": {
           "type": "number",
           "default": 4848,
           "minimum": 1024,
           "maximum": 65535,
-          "description": "TCP port for the COCRUTV Core Daemon."
+          "description": "TCP port for the ASK Core Daemon."
         },
-        "claude-usage-monitor.daemon.token": {
+        "ask.daemon.token": {
           "type": "string",
           "default": "",
-          "description": "Optional Bearer token required by remote/mobile clients accessing the Daemon."
+          "description": "Optional Bearer token required by remote/mobile clients accessing the ASK Daemon."
         },
-        "claude-usage-monitor.notifications.desktop": {
+        "ask.notifications.profile": {
+          "type": "string",
+          "enum": [
+            "autonomous",
+            "balanced",
+            "debug"
+          ],
+          "enumDescriptions": [
+            "Notify only for indispensable human decisions, unrecoverable blockers, critical events, and mission completions (never internal orchestrator/agent requests)",
+            "Standard supervision notifications while suppressing internal orchestrator/agent requests and sub-task chatter",
+            "Record full diagnostic activity log while still keeping internal orchestrator/agent requests non-intrusive"
+          ],
+          "default": "balanced",
+          "description": "Hierarchical notification profile (overridable per project in <repo>/.ask/config.json)."
+        },
+        "ask.notifications.desktop": {
           "type": "boolean",
           "default": true,
-          "description": "Enable OS/VS Code intrusive notifications for genuine interventions, blocked lock conflicts, and critical quota exhaustion."
+          "description": "Enable OS/VS Code intrusive notifications for eligible human-addressed alerts."
         },
-        "claude-usage-monitor.notifications.minimumSeverity": {
+        "ask.notifications.minimumSeverity": {
           "type": "string",
           "enum": [
             "info",
@@ -177,103 +199,108 @@
             "critical"
           ],
           "default": "warning",
-          "description": "Minimum severity required before triggering intrusive desktop/VS Code alerts."
+          "description": "Minimum severity required before triggering intrusive desktop/VS Code alerts (balanced/debug profiles)."
         },
-        "claude-usage-monitor.notifications.cooldownMinutes": {
+        "ask.notifications.cooldownMinutes": {
           "type": "number",
           "default": 15,
           "minimum": 1,
           "maximum": 240,
           "description": "Default deduplication cooldown in minutes between repeated alerts."
         },
-        "claude-usage-monitor.notifications.quietHoursStart": {
+        "ask.notifications.quietHoursStart": {
           "type": "number",
           "default": -1,
           "minimum": -1,
           "maximum": 23,
           "description": "Hour of day (0-23) to begin quiet hours (suppresses non-critical popups). Set to -1 to disable."
         },
-        "claude-usage-monitor.notifications.quietHoursEnd": {
+        "ask.notifications.quietHoursEnd": {
           "type": "number",
           "default": -1,
           "minimum": -1,
           "maximum": 23,
           "description": "Hour of day (0-23) when quiet hours end. Set to -1 to disable."
         },
-        "claude-usage-monitor.notifications.ntfyUrl": {
+        "ask.notifications.ntfyUrl": {
           "type": "string",
           "default": "",
           "description": "Optional ntfy server base URL (e.g. https://ntfy.sh) for mobile push notifications."
         },
-        "claude-usage-monitor.notifications.ntfyTopic": {
+        "ask.notifications.ntfyTopic": {
           "type": "string",
           "default": "",
           "description": "Optional ntfy topic name for mobile push notifications."
         },
-        "claude-usage-monitor.localLlm.ollamaUrl": {
+        "ask.localLlm.ollamaUrl": {
           "type": "string",
           "default": "http://127.0.0.1:11434",
           "description": "Local Ollama URL for log/diff context compression (4B-8B model)."
         },
-        "claude-usage-monitor.localLlm.model": {
+        "ask.localLlm.model": {
           "type": "string",
           "default": "qwen2.5-coder:7b",
           "description": "Local Ollama model tag used for context compression."
         },
-        "claude-usage-monitor.kanban.filePath": {
+        "ask.kanban.filePath": {
           "type": "string",
           "default": "",
           "description": "Path to local kanban.md file. Leave blank to auto-detect in workspace root."
         },
-        "claude-usage-monitor.kanban.githubRepo": {
+        "ask.kanban.githubRepo": {
           "type": "string",
           "default": "",
           "description": "GitHub repository (owner/repo) for Kanban sync. Leave blank to detect from .git/config."
         },
-        "claude-usage-monitor.kanban.linearApiKey": {
+        "ask.kanban.linearApiKey": {
           "type": "string",
           "default": "",
-          "description": "Optional Linear API key for remote Kanban sync."
+          "description": "Optional Linear API key for remote Kanban sync (migrated automatically into VS Code SecretStorage)."
         },
-        "claude-usage-monitor.kanban.notionApiKey": {
+        "ask.kanban.notionApiKey": {
           "type": "string",
           "default": "",
-          "description": "Optional Notion API integration token for Kanban sync."
+          "description": "Optional Notion API integration token for Kanban sync (migrated automatically into VS Code SecretStorage)."
         },
-        "claude-usage-monitor.kanban.notionDatabaseId": {
+        "ask.kanban.notionDatabaseId": {
           "type": "string",
           "default": "",
           "description": "Optional Notion database ID for Kanban sync."
         },
-        "claude-usage-monitor.codexPath": {
+        "ask.codexPath": {
           "type": "string",
           "default": "",
-          "description": "Path to the codex binary. Leave blank to auto-detect (PATH, then the ChatGPT editor extension, then ~/.codex/bin)."
+          "description": "Path to the codex binary. Leave blank to auto-detect (PATH, editor extension, or ~/.codex/bin)."
         },
-        "claude-usage-monitor.routaticDbPath": {
+        "ask.antigravityPath": {
+          "type": "string",
+          "default": "",
+          "description": "Path to the official Antigravity CLI (`agy`) binary. Leave blank to auto-detect (PATH, ~/.local/bin/agy, or %LOCALAPPDATA%\\agy\\bin\\agy.exe)."
+        },
+        "ask.routaticDbPath": {
           "type": "string",
           "default": "",
           "description": "Path to the routatic-proxy SQLite database. Leave blank for ~/.local/share/routatic-proxy/data.db."
         },
-        "claude-usage-monitor.routaticLimits.fiveHour": {
+        "ask.routaticLimits.fiveHour": {
           "type": "number",
           "default": 12,
           "minimum": 1,
           "description": "Assumed 5-hour spend budget (USD) used to turn routatic cost into a percentage."
         },
-        "claude-usage-monitor.routaticLimits.weekly": {
+        "ask.routaticLimits.weekly": {
           "type": "number",
           "default": 30,
           "minimum": 1,
           "description": "Assumed weekly spend budget (USD) for routatic usage."
         },
-        "claude-usage-monitor.routaticLimits.monthly": {
+        "ask.routaticLimits.monthly": {
           "type": "number",
           "default": 60,
           "minimum": 1,
           "description": "Assumed monthly spend budget (USD) for routatic usage."
         },
-        "claude-usage-monitor.statusBarAggregate": {
+        "ask.statusBarAggregate": {
           "type": "string",
           "enum": [
             "average",
@@ -288,7 +315,7 @@
           "default": "average",
           "description": "How the status bar combines the connected providers."
         },
-        "claude-usage-monitor.clockFormat": {
+        "ask.clockFormat": {
           "type": "string",
           "enum": [
             "auto",
@@ -298,7 +325,7 @@
           "default": "auto",
           "description": "Clock format for reset times."
         },
-        "claude-usage-monitor.statusBar": {
+        "ask.statusBar": {
           "type": "string",
           "enum": [
             "5h",
@@ -308,7 +335,7 @@
           "default": "5h",
           "description": "Which quota window drives the countdown shown in the status bar."
         },
-        "claude-usage-monitor.statusBarColorFrom": {
+        "ask.statusBarColorFrom": {
           "type": "string",
           "enum": [
             "5h",
@@ -318,21 +345,21 @@
           "default": "max",
           "description": "Which quota window each provider contributes to the status bar percentage and colour."
         },
-        "claude-usage-monitor.warningThreshold": {
+        "ask.warningThreshold": {
           "type": "number",
           "default": 60,
           "minimum": 1,
           "maximum": 99,
           "description": "Warning threshold percentage (orange)."
         },
-        "claude-usage-monitor.errorThreshold": {
+        "ask.errorThreshold": {
           "type": "number",
           "default": 80,
           "minimum": 1,
           "maximum": 100,
           "description": "Error threshold percentage (red)."
         },
-        "claude-usage-monitor.modelMappings": {
+        "ask.modelMappings": {
           "type": "array",
           "default": [
             {
@@ -357,7 +384,7 @@
     },
     "icons": {
       "claude-icon": {
-        "description": "Claude AI icon",
+        "description": "ASK Agent Icon",
         "default": {
           "fontPath": "./resources/Glyphter.woff",
           "fontCharacter": "\\005E"
@@ -398,18 +425,22 @@
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/AnnonyWOLFRODA/COCRUTV.git"
+    "url": "https://github.com/AnnonyWOLFRODA/ASK.git"
   },
   "bugs": {
-    "url": "https://github.com/AnnonyWOLFRODA/COCRUTV/issues"
+    "url": "https://github.com/AnnonyWOLFRODA/ASK/issues"
   },
-  "homepage": "https://github.com/AnnonyWOLFRODA/COCRUTV#readme",
+  "homepage": "https://github.com/AnnonyWOLFRODA/ASK#readme",
   "keywords": [
+    "ask",
+    "agent-supervision-kernel",
+    "orchestration",
     "claude",
     "codex",
+    "antigravity",
     "opencode",
+    "mcp",
     "usage",
-    "quota",
-    "status bar"
+    "quota"
   ]
 }

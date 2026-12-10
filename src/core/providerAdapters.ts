@@ -3,6 +3,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { execFile, spawn, type ChildProcess } from 'child_process';
 import { randomUUID } from 'crypto';
+import { resolveAntigravityBinary } from '../providers/antigravity';
 import { resolveCodexBinary } from '../providers/codex';
 import { redactSecrets } from './config';
 import {
@@ -901,12 +902,214 @@ export class DeterministicLocalAdapter implements AgentExecutionAdapter {
 	}
 }
 
+/**
+ * Official Google Antigravity CLI (`agy`) headless execution adapter.
+ * Verified against `agy` v1.5.28:
+ * - Read-only / auditor / reviewer / orchestrator roles run with `--mode plan`
+ * - Writable implementer roles run with `--mode accept-edits --sandbox` (blocks unapproved Bash with structured `denied_actions`)
+ * - Supports `--output-format json`, `--model`, `--effort`, and `--conversation <id>` resume
+ * - Never combines `--disable-slash-commands` with `--mode plan` (which disables plan mode in agy CLI)
+ */
+export class AntigravityCliAdapter implements AgentExecutionAdapter {
+	readonly engineId = 'antigravity-cli' as const;
+	readonly provider = 'google' as const;
+	readonly executionMode = 'real' as const;
+
+	async detect(entry?: EngineCatalogEntry): Promise<EngineHealthStatus> {
+		const bin = resolveAntigravityBinary(entry?.binaryPath);
+		if (!bin) {
+			return {
+				engine: this.engineId,
+				provider: this.provider,
+				label: entry?.label ?? 'Antigravity CLI (agy)',
+				available: false,
+				executionMode: this.executionMode,
+				reason: 'agy binary not found (PATH, ~/.local/bin/agy, or %LOCALAPPDATA%\\agy\\bin\\agy.exe)',
+			};
+		}
+		const ver = await probeBinaryVersion(bin, ['--version']);
+		if (!ver) {
+			return {
+				engine: this.engineId,
+				provider: this.provider,
+				label: entry?.label ?? 'Antigravity CLI (agy)',
+				available: false,
+				executionMode: this.executionMode,
+				binaryPath: bin,
+				reason: 'agy binary failed --version probe',
+			};
+		}
+		return {
+			engine: this.engineId,
+			provider: this.provider,
+			label: entry?.label ?? 'Antigravity CLI (agy)',
+			available: true,
+			executionMode: this.executionMode,
+			binaryPath: bin,
+			version: ver,
+			reason: `Ready (agy ${ver})`,
+		};
+	}
+
+	async execute(
+		req: AgentTaskExecutionRequest,
+		policy: AskPolicyConfig,
+		enforcer: PolicyEnforcer,
+	): Promise<AgentTaskExecutionResult> {
+		const started = Date.now();
+		const entry = policy.engines[this.engineId];
+		const bin = resolveAntigravityBinary(entry?.binaryPath);
+		if (!bin) {
+			return {
+				ok: false,
+				executionMode: this.executionMode,
+				provider: this.provider,
+				engine: this.engineId,
+				modelRequested: req.assignment.model,
+				effort: req.assignment.effort,
+				exitCode: null,
+				durationMs: Date.now() - started,
+				summary: 'Antigravity CLI (agy) binary not found',
+				stdout: '',
+				stderr: 'agy binary not found',
+				error: 'Antigravity CLI (agy) binary not found',
+			};
+		}
+
+		const approvedSet = new Set<SensitiveActionKind>(req.approvedActions ?? []);
+		const isReadOnly =
+			entry?.sandboxMode === 'read-only' ||
+			req.role === 'auditor' ||
+			req.role === 'reviewer' ||
+			req.role === 'orchestrator';
+
+		const args: string[] = ['--output-format', 'json'];
+		if (isReadOnly) {
+			args.push('--mode', 'plan');
+		} else {
+			args.push('--mode', 'accept-edits', '--sandbox');
+		}
+		if (req.assignment.model && req.assignment.model !== 'auto') {
+			args.push('--model', req.assignment.model);
+		}
+		if (req.assignment.effort) {
+			const mappedEffort = req.assignment.effort === 'xhigh' || req.assignment.effort === 'max' ? 'high' : req.assignment.effort;
+			args.push('--effort', mappedEffort);
+		}
+		if (req.resumeSessionId) {
+			args.push('--conversation', req.resumeSessionId);
+		}
+		// Official headless flag takes the prompt as its value (`--print <prompt>`)
+		args.push('--print', req.prompt);
+
+		const env = {
+			...enforcer.buildSanitizedEnv(process.env),
+			...enforcer.buildGitPushGuardEnv(approvedSet),
+		};
+		const isCmd = process.platform === 'win32' && /\.(?:cmd|bat)$/i.test(bin);
+		const run = await spawnWithTimeout({
+			command: bin,
+			args,
+			cwd: req.cwd,
+			env,
+			timeoutMs: req.timeoutMs,
+			shell: isCmd,
+			signal: req.signal,
+			onSpawn: req.onSpawn,
+			onLog: req.onLog,
+		});
+
+		let summary = '';
+		let sessionId: string | undefined;
+		let tokensUsed: number | undefined;
+		let jsonError: string | undefined;
+		let deniedActions: Array<{ action?: string; display_name?: string }> = [];
+		let statusOk = run.exitCode === 0;
+
+		const jsonStart = run.stdout.indexOf('{');
+		if (jsonStart >= 0) {
+			try {
+				const parsed = JSON.parse(run.stdout.slice(jsonStart)) as {
+					conversation_id?: string;
+					status?: string;
+					response?: string;
+					structured_output?: unknown;
+					error?: string;
+					denied_actions?: Array<{ action?: string; display_name?: string }>;
+					usage?: { total_tokens?: number; input_tokens?: number; output_tokens?: number };
+				};
+				if (parsed.conversation_id) {
+					sessionId = String(parsed.conversation_id);
+				}
+				if (parsed.response) {
+					summary = redactSecrets(String(parsed.response).trim());
+				} else if (parsed.structured_output !== undefined) {
+					summary = redactSecrets(JSON.stringify(parsed.structured_output));
+				}
+				if (parsed.usage) {
+					tokensUsed = Number(
+						parsed.usage.total_tokens ??
+							(parsed.usage.input_tokens ?? 0) + (parsed.usage.output_tokens ?? 0),
+					);
+				}
+				if (parsed.error) {
+					jsonError = redactSecrets(String(parsed.error));
+				}
+				if (Array.isArray(parsed.denied_actions)) {
+					deniedActions = parsed.denied_actions;
+				}
+				if (parsed.status && parsed.status !== 'SUCCESS') {
+					statusOk = false;
+				}
+			} catch {
+				summary = redactSecrets(run.stdout.trim().slice(0, 4000));
+			}
+		} else {
+			summary = redactSecrets(run.stdout.trim().slice(0, 4000));
+		}
+
+		const deniedNote =
+			deniedActions.length > 0
+				? `Antigravity sandbox denied actions: ${deniedActions.map((d) => d.display_name || d.action || 'unknown').join(', ')}`
+				: undefined;
+		const combinedErr = `${jsonError ?? ''}\n${run.stderr}\n${summary}`;
+		const quotaExhausted = detectQuotaError(combinedErr);
+		const ok = statusOk && !run.timedOut && !run.aborted && !quotaExhausted && !(deniedActions.length > 0 && !summary);
+
+		return {
+			ok,
+			executionMode: this.executionMode,
+			provider: this.provider,
+			engine: this.engineId,
+			modelRequested: req.assignment.model,
+			modelObserved: req.assignment.model !== 'auto' ? req.assignment.model : undefined,
+			effort: req.assignment.effort,
+			sessionId,
+			exitCode: run.exitCode,
+			durationMs: Date.now() - started,
+			summary: summary || deniedNote || (ok ? 'Completed' : jsonError || run.stderr.trim().slice(0, 1000) || 'Failed'),
+			stdout: run.stdout,
+			stderr: run.stderr,
+			error: ok
+				? undefined
+				: run.timedOut
+					? `Timed out after ${req.timeoutMs}ms`
+					: run.aborted
+						? 'Aborted'
+						: jsonError || deniedNote || run.stderr.trim() || `agy exited with code ${run.exitCode}`,
+			quotaExhausted,
+			tokensUsed,
+		};
+	}
+}
+
 export class AdapterRegistry {
 	private adapters = new Map<string, AgentExecutionAdapter>();
 
 	constructor() {
 		this.register(new ClaudeCodeAdapter());
 		this.register(new CodexCliAdapter());
+		this.register(new AntigravityCliAdapter());
 		this.register(
 			new GenericCliAdapter(
 				'gemini-cli',

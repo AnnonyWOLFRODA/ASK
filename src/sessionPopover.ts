@@ -212,7 +212,7 @@ a.task-link:hover { text-decoration:underline; }
 <div class="ask-header">
 	<div class="ask-brand">
 		<h1>ASK — Agent Supervision Kernel</h1>
-		<span class="brand-tag">COCRUTV Core</span>
+		<span class="brand-tag">ASK Core</span>
 	</div>
 	<button class="refresh-btn" id="btn-refresh" title="Refresh quotas, processes, and boards now">↻ Refresh</button>
 </div>
@@ -1194,12 +1194,13 @@ function render(d) {
 			'<label class="toggle"><input type="checkbox" data-provider="' + p.id + '"' + (p.enabled ? ' checked' : '') + (p.detected ? '' : ' disabled') + '> Enabled</label>' +
 			'</div>';
 	});
-	sHtml += '<div class="setting-row"><span class="setting-label">Codex binary path (blank = auto)</span><input type="text" class="setting-input wide" data-key="claude-usage-monitor.codexPath" value="' + esc(cfg.codexPath || '') + '" placeholder="auto-detected"></div>';
-	sHtml += '<div class="setting-row"><span class="setting-label">Routatic / OpenCode DB path</span><input type="text" class="setting-input wide" data-key="claude-usage-monitor.routaticDbPath" value="' + esc(cfg.routaticDbPath || '') + '" placeholder="~/.local/share/routatic-proxy/data.db"></div>';
+	sHtml += '<div class="setting-row"><span class="setting-label">Codex binary path (blank = auto)</span><input type="text" class="setting-input wide" data-key="ask.codexPath" value="' + esc(cfg.codexPath || '') + '" placeholder="auto-detected"></div>';
+	sHtml += '<div class="setting-row"><span class="setting-label">Antigravity CLI (agy) binary path (blank = auto)</span><input type="text" class="setting-input wide" data-key="ask.antigravityPath" value="' + esc(cfg.antigravityPath || '') + '" placeholder="auto-detected (~/.local/bin/agy)"></div>';
+	sHtml += '<div class="setting-row"><span class="setting-label">Routatic / OpenCode DB path</span><input type="text" class="setting-input wide" data-key="ask.routaticDbPath" value="' + esc(cfg.routaticDbPath || '') + '" placeholder="~/.local/share/routatic-proxy/data.db"></div>';
 	sHtml += '<div class="setting-row"><span class="setting-label">Routatic 5h / Weekly / Monthly ($)</span><span style="display:flex;gap:4px">' +
-		'<input type="number" class="setting-input" style="width:58px" data-key="claude-usage-monitor.routaticLimits.fiveHour" min="1" value="' + (cfg.routaticLimits ? cfg.routaticLimits.fiveHour : 12) + '">' +
-		'<input type="number" class="setting-input" style="width:58px" data-key="claude-usage-monitor.routaticLimits.weekly" min="1" value="' + (cfg.routaticLimits ? cfg.routaticLimits.weekly : 30) + '">' +
-		'<input type="number" class="setting-input" style="width:58px" data-key="claude-usage-monitor.routaticLimits.monthly" min="1" value="' + (cfg.routaticLimits ? cfg.routaticLimits.monthly : 60) + '">' +
+		'<input type="number" class="setting-input" style="width:58px" data-key="ask.routaticLimits.fiveHour" min="1" value="' + (cfg.routaticLimits ? cfg.routaticLimits.fiveHour : 12) + '">' +
+		'<input type="number" class="setting-input" style="width:58px" data-key="ask.routaticLimits.weekly" min="1" value="' + (cfg.routaticLimits ? cfg.routaticLimits.weekly : 30) + '">' +
+		'<input type="number" class="setting-input" style="width:58px" data-key="ask.routaticLimits.monthly" min="1" value="' + (cfg.routaticLimits ? cfg.routaticLimits.monthly : 60) + '">' +
 		'</span></div>';
 	sHtml += '</div>';
 
@@ -1275,35 +1276,40 @@ function render(d) {
 		'<div class="hint">Connected models are discovered from local provider caches &amp; active configs (~/.codex/models_cache.json, ~/.claude/cache/model-catalog). Typing any manual model ID works as a custom fallback.</div>' +
 		'</div>';
 
-	// Card C: Notifications, Cooldowns & Quiet Hours
-	sHtml += '<div class="card"><div class="section-title"><span>3. Notifications, Cooldowns &amp; Quiet Hours</span></div>';
-	sHtml += '<div class="setting-row"><span class="setting-label">Enable intrusive desktop/IDE popups (interventions, lock blocks, critical alerts)</span>' +
-		'<input type="checkbox" class="setting-toggle" data-key="claude-usage-monitor.notifications.desktop"' + (cfg.desktopNotifications !== false ? ' checked' : '') + '></div>';
-	sHtml += '<div class="setting-row"><span class="setting-label">Minimum severity for popups</span><select class="setting-control" data-key="claude-usage-monitor.notifications.minimumSeverity">' +
+	// Card C: Notifications, Profiles, Cooldowns & Quiet Hours
+	sHtml += '<div class="card"><div class="section-title"><span>3. Hierarchical Notifications, Profiles &amp; Quiet Hours</span></div>';
+	sHtml += '<div class="setting-row"><span class="setting-label">Notification profile (autonomous = only human decisions, blockers, critical &amp; mission end)</span><select class="setting-control" data-key="ask.notifications.profile">' +
+		'<option value="autonomous"' + sel(cfg.notificationProfile || 'balanced', 'autonomous') + '>Autonomous (minimal)</option>' +
+		'<option value="balanced"' + sel(cfg.notificationProfile || 'balanced', 'balanced') + '>Balanced (standard)</option>' +
+		'<option value="debug"' + sel(cfg.notificationProfile || 'balanced', 'debug') + '>Debug (full log)</option>' +
+		'</select></div>';
+	sHtml += '<div class="setting-row"><span class="setting-label">Enable intrusive desktop/IDE popups (human-addressed alerts only)</span>' +
+		'<input type="checkbox" class="setting-toggle" data-key="ask.notifications.desktop"' + (cfg.desktopNotifications !== false ? ' checked' : '') + '></div>';
+	sHtml += '<div class="setting-row"><span class="setting-label">Minimum severity for popups</span><select class="setting-control" data-key="ask.notifications.minimumSeverity">' +
 		'<option value="info"' + sel(cfg.minimumNotificationSeverity || 'warning', 'info') + '>Info</option>' +
 		'<option value="warning"' + sel(cfg.minimumNotificationSeverity || 'warning', 'warning') + '>Warning</option>' +
 		'<option value="error"' + sel(cfg.minimumNotificationSeverity || 'warning', 'error') + '>Error</option>' +
 		'<option value="critical"' + sel(cfg.minimumNotificationSeverity || 'warning', 'critical') + '>Critical only</option>' +
 		'</select></div>';
-	sHtml += '<div class="setting-row"><span class="setting-label">Default alert cooldown (minutes)</span><input type="number" class="setting-input" data-key="claude-usage-monitor.notifications.cooldownMinutes" min="1" max="240" value="' + (cfg.notificationCooldownMinutes || 15) + '"></div>';
+	sHtml += '<div class="setting-row"><span class="setting-label">Default alert cooldown (minutes)</span><input type="number" class="setting-input" data-key="ask.notifications.cooldownMinutes" min="1" max="240" value="' + (cfg.notificationCooldownMinutes || 15) + '"></div>';
 	sHtml += '<div class="setting-row"><span class="setting-label">Quiet hours (-1 = disabled, 0-23h)</span><span style="display:flex;gap:6px;align-items:center">' +
-		'<span class="label">From</span><input type="number" class="setting-input" style="width:56px" data-key="claude-usage-monitor.notifications.quietHoursStart" min="-1" max="23" value="' + (cfg.quietHoursStart != null ? cfg.quietHoursStart : -1) + '">' +
-		'<span class="label">To</span><input type="number" class="setting-input" style="width:56px" data-key="claude-usage-monitor.notifications.quietHoursEnd" min="-1" max="23" value="' + (cfg.quietHoursEnd != null ? cfg.quietHoursEnd : -1) + '">' +
+		'<span class="label">From</span><input type="number" class="setting-input" style="width:56px" data-key="ask.notifications.quietHoursStart" min="-1" max="23" value="' + (cfg.quietHoursStart != null ? cfg.quietHoursStart : -1) + '">' +
+		'<span class="label">To</span><input type="number" class="setting-input" style="width:56px" data-key="ask.notifications.quietHoursEnd" min="-1" max="23" value="' + (cfg.quietHoursEnd != null ? cfg.quietHoursEnd : -1) + '">' +
 		'</span></div>';
 	sHtml += '</div>';
 
 	// Card D: Status Bar, Daemon, Kanban, MCP & Security
 	sHtml += '<div class="card"><div class="section-title"><span>4. Status Bar, Daemon, Integrations &amp; Security</span></div>';
-	sHtml += '<div class="setting-row"><span class="setting-label">Status bar countdown window</span><select class="setting-control" data-key="claude-usage-monitor.statusBar"><option value="5h"' + sel(cfg.statusBar, '5h') + '>Short (5h)</option><option value="7d"' + sel(cfg.statusBar, '7d') + '>Long (7d)</option><option value="both"' + sel(cfg.statusBar, 'both') + '>Both</option></select></div>';
-	sHtml += '<div class="setting-row"><span class="setting-label">Status bar percentage source</span><select class="setting-control" data-key="claude-usage-monitor.statusBarColorFrom"><option value="5h"' + sel(cfg.colorFrom, '5h') + '>Short window</option><option value="7d"' + sel(cfg.colorFrom, '7d') + '>Long window</option><option value="max"' + sel(cfg.colorFrom, 'max') + '>Highest</option></select></div>';
-	sHtml += '<div class="setting-row"><span class="setting-label">Status bar summary mode</span><select class="setting-control" data-key="claude-usage-monitor.statusBarAggregate"><option value="average"' + sel(cfg.aggregate, 'average') + '>Average</option><option value="max"' + sel(cfg.aggregate, 'max') + '>Highest</option><option value="perProvider"' + sel(cfg.aggregate, 'perProvider') + '>Show each</option></select></div>';
-	sHtml += '<div class="setting-row"><span class="setting-label">Clock format</span><select class="setting-control" data-key="claude-usage-monitor.clockFormat"><option value="auto"' + sel(cfg.clockFmt, 'auto') + '>Auto</option><option value="12h"' + sel(cfg.clockFmt, '12h') + '>12h</option><option value="24h"' + sel(cfg.clockFmt, '24h') + '>24h</option></select></div>';
+	sHtml += '<div class="setting-row"><span class="setting-label">Status bar countdown window</span><select class="setting-control" data-key="ask.statusBar"><option value="5h"' + sel(cfg.statusBar, '5h') + '>Short (5h)</option><option value="7d"' + sel(cfg.statusBar, '7d') + '>Long (7d)</option><option value="both"' + sel(cfg.statusBar, 'both') + '>Both</option></select></div>';
+	sHtml += '<div class="setting-row"><span class="setting-label">Status bar percentage source</span><select class="setting-control" data-key="ask.statusBarColorFrom"><option value="5h"' + sel(cfg.colorFrom, '5h') + '>Short window</option><option value="7d"' + sel(cfg.colorFrom, '7d') + '>Long window</option><option value="max"' + sel(cfg.colorFrom, 'max') + '>Highest</option></select></div>';
+	sHtml += '<div class="setting-row"><span class="setting-label">Status bar summary mode</span><select class="setting-control" data-key="ask.statusBarAggregate"><option value="average"' + sel(cfg.aggregate, 'average') + '>Average</option><option value="max"' + sel(cfg.aggregate, 'max') + '>Highest</option><option value="perProvider"' + sel(cfg.aggregate, 'perProvider') + '>Show each</option></select></div>';
+	sHtml += '<div class="setting-row"><span class="setting-label">Clock format</span><select class="setting-control" data-key="ask.clockFormat"><option value="auto"' + sel(cfg.clockFmt, 'auto') + '>Auto</option><option value="12h"' + sel(cfg.clockFmt, '12h') + '>12h</option><option value="24h"' + sel(cfg.clockFmt, '24h') + '>24h</option></select></div>';
 	sHtml += '<div class="setting-row"><span class="setting-label">Thresholds (Warning % / Error %)</span><span style="display:flex;gap:6px">' +
-		'<input type="number" class="setting-input" style="width:60px" data-key="claude-usage-monitor.warningThreshold" min="1" max="99" value="' + warnT + '">' +
-		'<input type="number" class="setting-input" style="width:60px" data-key="claude-usage-monitor.errorThreshold" min="1" max="100" value="' + errT + '">' +
+		'<input type="number" class="setting-input" style="width:60px" data-key="ask.warningThreshold" min="1" max="99" value="' + warnT + '">' +
+		'<input type="number" class="setting-input" style="width:60px" data-key="ask.errorThreshold" min="1" max="100" value="' + errT + '">' +
 		'</span></div>';
-	sHtml += '<div class="setting-row"><span class="setting-label">GitHub Kanban repository (owner/repo)</span><input type="text" class="setting-input wide" data-key="claude-usage-monitor.kanban.githubRepo" value="' + esc(cfg.githubRepo || '') + '" placeholder="auto-detect from .git/config"></div>';
-	sHtml += '<div class="setting-row"><span class="setting-label">Local kanban.md path (blank = auto)</span><input type="text" class="setting-input wide" data-key="claude-usage-monitor.kanban.filePath" value="' + esc(cfg.kanbanFilePath || '') + '" placeholder="workspace/kanban.md"></div>';
+	sHtml += '<div class="setting-row"><span class="setting-label">GitHub Kanban repository (owner/repo)</span><input type="text" class="setting-input wide" data-key="ask.kanban.githubRepo" value="' + esc(cfg.githubRepo || '') + '" placeholder="auto-detect from .git/config"></div>';
+	sHtml += '<div class="setting-row"><span class="setting-label">Local kanban.md path (blank = auto)</span><input type="text" class="setting-input wide" data-key="ask.kanban.filePath" value="' + esc(cfg.kanbanFilePath || '') + '" placeholder="workspace/kanban.md"></div>';
 	sHtml += '<div class="setting-row"><span class="setting-label">Linear Kanban integration</span><span class="badge ' + (cfg.linearApiKeySet ? 'badge-ok' : 'badge-muted') + '">' + (cfg.linearApiKeySet ? 'API Key Configured' : 'Not Configured — set in VS Code Settings') + '</span></div>';
 	sHtml += '<div class="setting-row"><span class="setting-label">Core HTTP/SSE Daemon URL</span><code>' + esc(sup.daemonUrl || 'Disabled') + '</code></div>';
 	sHtml += '<div class="card-actions" style="margin-top:10px">' +
@@ -1752,8 +1758,10 @@ export class UsagePanel {
 					aggregate: cfg.aggregate,
 					clockFmt: cfg.clockFormat,
 					codexPath: cfg.codexPath,
+					antigravityPath: cfg.antigravityPath,
 					routaticDbPath: cfg.routaticDbPath,
 					routaticLimits: cfg.routaticLimits,
+					notificationProfile: cfg.notificationProfile,
 					desktopNotifications: cfg.desktopNotifications,
 					minimumNotificationSeverity: cfg.minimumNotificationSeverity,
 					notificationCooldownMinutes: cfg.notificationCooldownMinutes,
@@ -1811,7 +1819,7 @@ export class UsagePanel {
 		if (msg.command === 'ready') {
 			this.sendData();
 		} else if (msg.command === 'refresh') {
-			vscode.commands.executeCommand('claude-usage-monitor.refresh');
+			vscode.commands.executeCommand('ask.refresh');
 		} else if (msg.command === 'updateSetting') {
 			const key = String(msg.key || '');
 			if (key.startsWith(`${CONFIG_SECTION}.`)) {
@@ -1821,7 +1829,7 @@ export class UsagePanel {
 			}
 		} else if (msg.command === 'toggleProvider') {
 			await setProviderEnabled(msg.provider as ProviderId, Boolean(msg.value));
-			vscode.commands.executeCommand('claude-usage-monitor.refresh');
+			vscode.commands.executeCommand('ask.refresh');
 		} else if (msg.command === 'updateMapping') {
 			const mappings = [...(this.lastCombined?.modelMappings ?? [])];
 			const idx = Number(msg.idx);

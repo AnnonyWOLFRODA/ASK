@@ -26,6 +26,7 @@ export type OrchestrationProviderId =
 export type ExecutionEngineId =
 	| 'claude-code'
 	| 'codex-cli'
+	| 'antigravity-cli'
 	| 'gemini-cli'
 	| 'opencode-cli'
 	| 'generic-cli'
@@ -71,6 +72,75 @@ export type SensitiveActionKind =
 	| 'credential_access'
 	| 'scope_expansion'
 	| 'custom_gate';
+
+/** Who holds legal authority to approve or deny a request. */
+export type DecidingAuthority = 'human' | 'orchestrator' | 'policy_engine';
+
+/** Who the authorization or notification request is routed to. */
+export type RequestRecipient = 'human' | 'orchestrator' | 'agent';
+
+/** Configurable notification verbosity profile (global or per-project). */
+export type NotificationProfile = 'autonomous' | 'balanced' | 'debug';
+
+/**
+ * Actions that can NEVER be delegated to an orchestrator or sub-agent regardless of
+ * project/mission configuration — human authority is strictly mandatory.
+ */
+export const NON_DELEGATABLE_HUMAN_ACTIONS: readonly SensitiveActionKind[] = [
+	'git_push',
+	'merge_to_main',
+	'release_publish',
+	'destructive_fs',
+	'credential_access',
+	'schema_migration',
+] as const;
+
+export interface DelegationScope {
+	/** Actions the user explicitly allows an orchestrator to decide without paging the human. */
+	allowedActions: SensitiveActionKind[];
+	/** Actions strictly prohibited from delegation (always enforced to include NON_DELEGATABLE_HUMAN_ACTIONS). */
+	neverDelegateActions: SensitiveActionKind[];
+	/** Maximum nested delegation/escalation hops before forcing human escalation. */
+	maxDepth: number;
+	/** Optional relative write-scope prefixes bounded by this delegation. */
+	allowedWriteScopes?: string[];
+}
+
+export interface HumanEscalationInfo {
+	required: boolean;
+	reason?: string;
+	escalatedFrom?: 'agent' | 'orchestrator';
+	escalationDepth: number;
+	parentApprovalId?: string;
+	blocking: boolean;
+	/** Set when an agent/sub-orchestrator attempted to claim authority exceeding user-granted rights. */
+	privilegeEscalationBlocked?: boolean;
+}
+
+export interface NotificationPolicyConfig {
+	/** Global or per-project profile: autonomous (only indispensable human decisions/blockers/critical/mission-end), balanced, or debug. */
+	profile: NotificationProfile;
+	/** Allow OS desktop toasts for eligible human-targeted notifications. */
+	desktop: boolean;
+	/** Allow ntfy push for eligible human-targeted notifications. */
+	ntfy: boolean;
+	/** Allow Android SSE tray notifications for eligible human-targeted notifications. */
+	android: boolean;
+	/** Notify the human when an orchestrated mission reaches terminal completion. */
+	notifyOnMissionComplete: boolean;
+	/** Never page the human for requests routed exclusively to an orchestrator or another agent. */
+	suppressInternalAgentRequests: boolean;
+}
+
+export interface AuthorizationRoutingDecision {
+	action: SensitiveActionKind | 'arbitration';
+	decidingAuthority: DecidingAuthority;
+	requestRecipient: RequestRecipient;
+	delegationScope: DelegationScope;
+	humanEscalation: HumanEscalationInfo;
+	shouldNotifyUser: boolean;
+	reason: string;
+}
 
 export interface ModelAssignment {
 	provider: OrchestrationProviderId;
@@ -205,6 +275,23 @@ export const ADAPTER_SECURITY_PROFILES: Record<ExecutionEngineId, AdapterSecurit
 			'Codex CLI itself requires access to ~/.codex/auth.json and OpenAI API endpoints to function',
 		],
 	},
+	'antigravity-cli': {
+		engine: 'antigravity-cli',
+		preExecutionEnforced: [
+			'Official Antigravity CLI (`agy`) headless mode: `--mode plan` (read-only/auditor/reviewer/orchestrator) or `--mode accept-edits --sandbox` (implementer, denies unapproved Bash via structured `denied_actions`)',
+			'Sanitized child env strips unrelated secrets and ASK daemon/admin tokens',
+			'GIT_CONFIG_COUNT pushInsteadOf blocks remote git push unless git_push approval is consumed',
+			'ASK runtime PolicyEnforcer gates declared sensitiveActions before spawning process',
+		],
+		postExecutionDetected: [
+			'verifyWriteScopes(), detectSymlinkEscapes(), detectSubmoduleViolations(), and verifyUserRepoUntouched() run before commit/integration',
+			'Structured `denied_actions` from `agy --output-format json` are surfaced to the orchestrator for explicit escalation',
+		],
+		nonEnforceableLimits: [
+			'Requires prior interactive `agy login` / OAuth session (`~/.gemini/antigravity-cli`) and outbound HTTPS to Google Antigravity endpoints',
+			'Terminal sandbox availability depends on host OS support (Linux/WSL/macOS/Windows); full read isolation requires an external OS container/VM',
+		],
+	},
 	'gemini-cli': {
 		engine: 'gemini-cli',
 		preExecutionEnforced: [
@@ -287,6 +374,8 @@ export interface AskPolicyConfig {
 	budgets: RetryAndBudgetPolicy;
 	git: GitIsolationPolicy;
 	security: SecurityExecutionPolicy;
+	delegation: DelegationScope;
+	notifications: NotificationPolicyConfig;
 }
 
 export type PartialAskPolicyConfig = {
@@ -299,6 +388,8 @@ export type PartialAskPolicyConfig = {
 	budgets?: Partial<RetryAndBudgetPolicy>;
 	git?: Partial<Omit<GitIsolationPolicy, 'forbidDestructiveGit' | 'forbidUserBranchOverwrite'>>;
 	security?: Partial<SecurityExecutionPolicy>;
+	delegation?: Partial<DelegationScope>;
+	notifications?: Partial<NotificationPolicyConfig>;
 };
 
 export interface PolicyEvaluationResult {
@@ -422,6 +513,17 @@ export const DEFAULT_ASK_POLICY: AskPolicyConfig = {
 			defaultEffort: 'medium',
 			maxConcurrency: 2,
 			capabilities: ['code_edit', 'shell_exec', 'testing', 'fast_triage'],
+			sandboxMode: 'workspace-write',
+		},
+		'antigravity-cli': {
+			id: 'antigravity-cli',
+			provider: 'google',
+			label: 'Antigravity CLI (agy)',
+			enabled: true,
+			defaultModel: 'auto',
+			defaultEffort: 'medium',
+			maxConcurrency: 2,
+			capabilities: ['code_edit', 'reasoning', 'review', 'audit', 'long_context', 'fast_triage'],
 			sandboxMode: 'workspace-write',
 		},
 		'deterministic-local': {
@@ -597,6 +699,19 @@ export const DEFAULT_ASK_POLICY: AskPolicyConfig = {
 		forbidTestWeakening: true,
 		approvalTtlMs: 30 * 60 * 1000,
 	},
+	delegation: {
+		allowedActions: ['scope_expansion', 'custom_gate'],
+		neverDelegateActions: [...NON_DELEGATABLE_HUMAN_ACTIONS],
+		maxDepth: 2,
+	},
+	notifications: {
+		profile: 'balanced',
+		desktop: true,
+		ntfy: true,
+		android: true,
+		notifyOnMissionComplete: true,
+		suppressInternalAgentRequests: true,
+	},
 };
 
 export function globalPolicyConfigPath(homeDir = cocrutvHomeDir()): string {
@@ -705,6 +820,40 @@ export function mergeAskPolicy(
 				]),
 			),
 		},
+		delegation: (() => {
+			const neverDel = Array.from(
+				new Set<SensitiveActionKind>([
+					...NON_DELEGATABLE_HUMAN_ACTIONS,
+					...(base.delegation?.neverDelegateActions ?? []),
+					...(override.delegation?.neverDelegateActions ?? []),
+				]),
+			);
+			const neverSet = new Set(neverDel);
+			const requestedAllowed =
+				override.delegation?.allowedActions ?? base.delegation?.allowedActions ?? ['scope_expansion', 'custom_gate'];
+			return {
+				allowedActions: Array.from(new Set(requestedAllowed.filter((a) => !neverSet.has(a)))),
+				neverDelegateActions: neverDel,
+				maxDepth: Math.max(
+					1,
+					Math.min(
+						8,
+						override.delegation?.maxDepth ?? base.delegation?.maxDepth ?? 2,
+					),
+				),
+				allowedWriteScopes:
+					override.delegation?.allowedWriteScopes ?? base.delegation?.allowedWriteScopes,
+			};
+		})(),
+		notifications: {
+			...(base.notifications ?? DEFAULT_ASK_POLICY.notifications),
+			...(override.notifications ?? {}),
+			// Never allow a lower layer to disable internal agent request suppression silently if base enforced it
+			suppressInternalAgentRequests:
+				override.notifications?.suppressInternalAgentRequests ??
+				base.notifications?.suppressInternalAgentRequests ??
+				true,
+		},
 	};
 }
 
@@ -804,6 +953,189 @@ export class PolicyEnforcer {
 			requiresApproval: false,
 			matchedAction: action,
 			reason: `Action '${action}' allowed by policy`,
+		};
+	}
+
+	/**
+	 * Authoritative hierarchical authorization router.
+	 * Explicitly separates:
+	 * - decidingAuthority (human vs orchestrator vs policy_engine)
+	 * - requestRecipient (human vs orchestrator vs agent)
+	 * - delegationScope (intersected with user-granted ceiling; NEVER exceeds user rights)
+	 * - humanEscalation (depth, parent chain, privilege-escalation detection)
+	 * - shouldNotifyUser (ALWAYS false when requestRecipient !== 'human')
+	 */
+	resolveAuthorizationRouting(params: {
+		action: SensitiveActionKind | 'arbitration';
+		requestedRecipient?: RequestRecipient;
+		requestedAuthority?: DecidingAuthority;
+		parentDelegationScope?: DelegationScope;
+		escalationDepth?: number;
+		parentApprovalId?: string;
+		escalatedFrom?: 'agent' | 'orchestrator';
+		blocking?: boolean;
+		requestedWriteScopes?: string[];
+	}): AuthorizationRoutingDecision {
+		const depth = Math.max(0, params.escalationDepth ?? 0);
+		const policyDel = this.policy.delegation ?? DEFAULT_ASK_POLICY.delegation;
+		const neverSet = new Set<SensitiveActionKind>([
+			...NON_DELEGATABLE_HUMAN_ACTIONS,
+			...(policyDel.neverDelegateActions ?? []),
+			...(params.parentDelegationScope?.neverDelegateActions ?? []),
+		]);
+		const humanRequiredSet = new Set<SensitiveActionKind>(this.policy.security.humanApprovalActions ?? []);
+
+		// Compute effective delegated ceiling: intersection of user policy & optional parent scope, minus human-only actions
+		const policyAllowed = (policyDel.allowedActions ?? []).filter(
+			(a) => !neverSet.has(a) && !humanRequiredSet.has(a),
+		);
+		const parentAllowedSet = params.parentDelegationScope
+			? new Set(params.parentDelegationScope.allowedActions)
+			: null;
+		const effectiveAllowed = policyAllowed.filter((a) => !parentAllowedSet || parentAllowedSet.has(a));
+		const effectiveMaxDepth = Math.min(
+			policyDel.maxDepth ?? 2,
+			params.parentDelegationScope?.maxDepth ?? policyDel.maxDepth ?? 2,
+		);
+		const policyScopes = policyDel.allowedWriteScopes ?? [];
+		const parentScopes = params.parentDelegationScope?.allowedWriteScopes;
+		let effectiveWriteScopes: string[] | undefined = policyScopes.length > 0 ? policyScopes : parentScopes;
+		if (policyScopes.length > 0 && parentScopes && parentScopes.length > 0) {
+			// Strict narrowing: a parent delegation scope can ONLY narrow, NEVER widen user-granted write scopes
+			effectiveWriteScopes = parentScopes.filter((s) => this.verifyWriteScopes([s], policyScopes).ok);
+		}
+		const effectiveScope: DelegationScope = {
+			allowedActions: effectiveAllowed,
+			neverDelegateActions: Array.from(neverSet),
+			maxDepth: effectiveMaxDepth,
+			allowedWriteScopes: effectiveWriteScopes,
+		};
+
+		let writeScopeExceeded = false;
+		if (
+			effectiveScope.allowedWriteScopes &&
+			effectiveScope.allowedWriteScopes.length > 0 &&
+			params.requestedWriteScopes &&
+			params.requestedWriteScopes.length > 0
+		) {
+			const check = this.verifyWriteScopes(params.requestedWriteScopes, effectiveScope.allowedWriteScopes);
+			if (!check.ok) {
+				writeScopeExceeded = true;
+			}
+		}
+
+		if (params.action === 'arbitration') {
+			const triedUnderRoute =
+				(params.requestedAuthority && params.requestedAuthority !== 'human') ||
+				(params.requestedRecipient && params.requestedRecipient !== 'human');
+			return {
+				action: 'arbitration',
+				decidingAuthority: 'human',
+				requestRecipient: 'human',
+				delegationScope: effectiveScope,
+				humanEscalation: {
+					required: true,
+					reason: triedUnderRoute
+						? 'Privilege escalation blocked: arbitration always requires human authority'
+						: 'Human arbitration required',
+					escalatedFrom: params.escalatedFrom ?? 'orchestrator',
+					escalationDepth: depth,
+					parentApprovalId: params.parentApprovalId,
+					blocking: params.blocking ?? true,
+					privilegeEscalationBlocked: Boolean(triedUnderRoute),
+				},
+				shouldNotifyUser: true,
+				reason: 'Arbitration is strictly bound to human authority',
+			};
+		}
+
+		const isNeverDelegatable = neverSet.has(params.action);
+		const isHumanGated = humanRequiredSet.has(params.action);
+		const canOrchestratorDecide =
+			!isNeverDelegatable &&
+			!isHumanGated &&
+			!writeScopeExceeded &&
+			depth < effectiveMaxDepth &&
+			effectiveAllowed.includes(params.action);
+
+		const triedNonHumanOnHumanOnly =
+			(isNeverDelegatable || isHumanGated || writeScopeExceeded) &&
+			((params.requestedAuthority && params.requestedAuthority !== 'human') ||
+				(params.requestedRecipient && params.requestedRecipient !== 'human'));
+
+		if (isNeverDelegatable || isHumanGated || writeScopeExceeded || depth >= effectiveMaxDepth) {
+			const escalationReason = isNeverDelegatable
+				? `Action '${params.action}' is non-delegatable and strictly requires human authority`
+				: isHumanGated
+					? `Action '${params.action}' is protected by user humanApprovalActions policy`
+					: writeScopeExceeded
+						? `Requested write scopes exceed delegated scope ceiling (${effectiveScope.allowedWriteScopes?.join(', ')})`
+						: `Nested delegation depth (${depth}) reached maximum limit (${effectiveMaxDepth}); escalated to human`;
+			return {
+				action: params.action,
+				decidingAuthority: 'human',
+				requestRecipient: 'human',
+				delegationScope: effectiveScope,
+				humanEscalation: {
+					required: true,
+					reason: escalationReason,
+					escalatedFrom: params.escalatedFrom ?? (depth > 0 ? 'orchestrator' : 'agent'),
+					escalationDepth: depth,
+					parentApprovalId: params.parentApprovalId,
+					blocking: params.blocking ?? true,
+					privilegeEscalationBlocked: Boolean(triedNonHumanOnHumanOnly),
+				},
+				shouldNotifyUser: true,
+				reason: escalationReason,
+			};
+		}
+
+		if (canOrchestratorDecide && params.requestedRecipient !== 'human' && params.requestedAuthority !== 'human') {
+			const recipient: RequestRecipient =
+				params.requestedRecipient === 'agent' ? 'agent' : 'orchestrator';
+			return {
+				action: params.action,
+				decidingAuthority: 'orchestrator',
+				requestRecipient: recipient,
+				delegationScope: effectiveScope,
+				humanEscalation: {
+					required: false,
+					escalatedFrom: params.escalatedFrom,
+					escalationDepth: depth,
+					parentApprovalId: params.parentApprovalId,
+					blocking: false,
+				},
+				// HARD RULE: requests routed to orchestrator/agent NEVER notify the human user
+				shouldNotifyUser: false,
+				reason: `Action '${params.action}' falls within user-granted orchestrator delegation scope (depth ${depth}/${effectiveMaxDepth})`,
+			};
+		}
+
+		const triedUnauthorizedDelegation =
+			!effectiveAllowed.includes(params.action) &&
+			((params.requestedAuthority && params.requestedAuthority !== 'human') ||
+				(params.requestedRecipient && params.requestedRecipient !== 'human'));
+
+		return {
+			action: params.action,
+			decidingAuthority: 'human',
+			requestRecipient: 'human',
+			delegationScope: effectiveScope,
+			humanEscalation: {
+				required: true,
+				reason: triedUnauthorizedDelegation
+					? `Privilege escalation blocked: action '${params.action}' is outside user-granted delegation scope`
+					: `Action '${params.action}' requires human decision`,
+				escalatedFrom: params.escalatedFrom ?? 'orchestrator',
+				escalationDepth: depth,
+				parentApprovalId: params.parentApprovalId,
+				blocking: params.blocking ?? true,
+				privilegeEscalationBlocked: Boolean(triedUnauthorizedDelegation),
+			},
+			shouldNotifyUser: true,
+			reason: triedUnauthorizedDelegation
+				? `Privilege escalation blocked: '${params.action}' routed to human authority`
+				: `Action '${params.action}' routed to human authority`,
 		};
 	}
 

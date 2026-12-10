@@ -40,17 +40,19 @@ describe('mcp: server tools & resources protocol compliance', () => {
 				method: 'tools/list',
 			});
 			const tools = (listTools?.result as { tools: Array<{ name: string }> }).tools;
-			assert.ok(tools.some((t) => t.name === 'cocrutv_get_quotas'));
-			assert.ok(tools.some((t) => t.name === 'cocrutv_acquire_lock'));
-			assert.ok(tools.some((t) => t.name === 'cocrutv_post_agent_result'));
+			assert.ok(tools.some((t) => t.name === 'ask_get_quotas'));
+			assert.ok(tools.some((t) => t.name === 'ask_acquire_lock'));
+			assert.ok(tools.some((t) => t.name === 'ask_post_agent_result'));
+			assert.ok(tools.some((t) => t.name === 'ask_list_decisions'));
+			assert.ok(!tools.some((t) => t.name.startsWith('cocrutv_')), 'Legacy cocrutv_ aliases must remain invisible in tools/list');
 
-			// 1. Report agent status
+			// 1. Report agent status (canonical ask_ name)
 			await core.mcp.handleRequest({
 				jsonrpc: '2.0',
 				id: 3,
 				method: 'tools/call',
 				params: {
-					name: 'cocrutv_report_status',
+					name: 'ask_report_status',
 					arguments: {
 						agentId: 'claude-mcp',
 						name: 'Claude Code',
@@ -62,13 +64,13 @@ describe('mcp: server tools & resources protocol compliance', () => {
 				},
 			});
 
-			// 2. Acquire & release lock
+			// 2. Acquire & release lock (canonical ask_ name)
 			const acq = await core.mcp.handleRequest({
 				jsonrpc: '2.0',
 				id: 4,
 				method: 'tools/call',
 				params: {
-					name: 'cocrutv_acquire_lock',
+					name: 'ask_acquire_lock',
 					arguments: { path: 'src/auth.ts', agentId: 'claude-mcp', workspace: tmpDir },
 				},
 			});
@@ -84,7 +86,7 @@ describe('mcp: server tools & resources protocol compliance', () => {
 				id: 5,
 				method: 'tools/call',
 				params: {
-					name: 'cocrutv_post_agent_result',
+					name: 'ask_post_agent_result',
 					arguments: {
 						agentId: 'claude-mcp',
 						provider: 'claude',
@@ -99,18 +101,29 @@ describe('mcp: server tools & resources protocol compliance', () => {
 				},
 			});
 
-			// 4. Read resources
+			// 4. Read resources (canonical ask:// and silent legacy cocrutv:// compatibility)
 			const kbRes = await core.mcp.handleRequest({
 				jsonrpc: '2.0',
 				id: 6,
 				method: 'resources/read',
-				params: { uri: 'cocrutv://kanban/board' },
+				params: { uri: 'ask://kanban/board' },
 			});
 			const tasks = JSON.parse(
 				(kbRes?.result as { contents: Array<{ text: string }> }).contents[0].text,
 			) as Array<{ id: string; status: string }>;
 			assert.strictEqual(tasks[0].id, 'COCRU-50');
 			assert.strictEqual(tasks[0].status, 'in_review');
+
+			const legacyKbRes = await core.mcp.handleRequest({
+				jsonrpc: '2.0',
+				id: 7,
+				method: 'resources/read',
+				params: { uri: 'cocrutv://kanban/board' },
+			});
+			const legacyTasks = JSON.parse(
+				(legacyKbRes?.result as { contents: Array<{ text: string }> }).contents[0].text,
+			) as Array<{ id: string; status: string }>;
+			assert.strictEqual(legacyTasks[0].id, 'COCRU-50');
 		} finally {
 			core.dispose();
 			fs.rmSync(tmpDir, { recursive: true, force: true });

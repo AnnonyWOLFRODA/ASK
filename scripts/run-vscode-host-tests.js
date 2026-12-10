@@ -46,25 +46,26 @@ async function main() {
 	const extensionTestsPath = path.join(repoRoot, 'out', 'test', 'vscodeHostSuite.js');
 	const vscodeExecutablePath = detectVsCodeExecutable();
 
-	const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'cocrutv-vsc-host-'));
+	const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'ask-vsc-host-'));
 	const workspaceDir = path.join(tmpBase, 'workspace');
 	const userDataDir = path.join(tmpBase, 'user-data');
 	const extensionsDir = path.join(tmpBase, 'extensions');
-	const cocrutvHome = path.join(tmpBase, 'cocrutv-home');
+	const askHome = path.join(tmpBase, 'ask-home');
 	fs.mkdirSync(path.join(workspaceDir, '.vscode'), { recursive: true });
 	fs.mkdirSync(userDataDir, { recursive: true });
 	fs.mkdirSync(extensionsDir, { recursive: true });
-	fs.mkdirSync(cocrutvHome, { recursive: true });
+	fs.mkdirSync(askHome, { recursive: true });
 
 	fs.writeFileSync(
 		path.join(workspaceDir, '.vscode', 'settings.json'),
 		JSON.stringify(
 			{
-				'claude-usage-monitor.daemon.enabled': true,
-				'claude-usage-monitor.daemon.host': '127.0.0.1',
-				'claude-usage-monitor.daemon.port': 14848,
-				'claude-usage-monitor.daemon.token': 'host-test-token',
-				'claude-usage-monitor.notifications.desktop': false,
+				'ask.daemon.enabled': true,
+				'ask.daemon.host': '127.0.0.1',
+				'ask.daemon.port': 14848,
+				'ask.daemon.token': 'host-test-token',
+				'ask.notifications.desktop': false,
+				'ask.notifications.profile': 'autonomous',
 			},
 			null,
 			2,
@@ -78,8 +79,8 @@ async function main() {
 			extensionDevelopmentPath: repoRoot,
 			extensionTestsPath,
 			extensionTestsEnv: {
-				COCRUTV_HOME: cocrutvHome,
-				COCRUTV_INPROCESS_DAEMON: '1',
+				ASK_HOME: askHome,
+				ASK_INPROCESS_DAEMON: '1',
 			},
 			launchArgs: [
 				workspaceDir,

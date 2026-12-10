@@ -30,6 +30,7 @@ import {
 	validatePolicyConfig,
 	type ModelAssignment,
 	type PartialAskPolicyConfig,
+	type SensitiveActionKind,
 } from './policyConfig';
 import { QuotaPredictor } from './predictor';
 import { discoverAvailableModels, ProjectGraphStore } from './projectGraph';
@@ -74,7 +75,18 @@ export class CocrutvCore extends EventEmitter {
 			predictor: this.predictor,
 			store: this.store,
 		});
-		this.notifications = new NotificationHub(this.getConfig, this.store);
+		this.notifications = new NotificationHub(
+			this.getConfig,
+			this.store,
+			() => {
+				try {
+					const ws = this.getConfig().workspaceRoot;
+					return loadEffectivePolicy({ workspaceRoot: ws || undefined }).notifications;
+				} catch {
+					return undefined;
+				}
+			},
+		);
 
 		this.locks = new SessionLockEngine({
 			store: this.store,
@@ -102,10 +114,21 @@ export class CocrutvCore extends EventEmitter {
 			lockEngine: this.locks,
 			onEvent: (ev) => {
 				this.emit('sse', { event: 'agent_event', data: ev });
+				const isOrchestratedSubtask = ev.type !== 'concurrent_file_activity' && ev.agent.id.startsWith('ask:');
 				if (ev.type === 'approval_requested') {
+					// Avoid duplicate user notifications for orchestrator-managed tasks (handled authoritatively by MissionOrchestrator)
+					// and strictly suppress user notifications when the recipient is orchestrator/agent rather than human.
+					const recipient = ev.agent.pendingApproval?.requestRecipient ?? 'human';
+					const authority = ev.agent.pendingApproval?.decidingAuthority ?? 'human';
+					if (isOrchestratedSubtask || recipient !== 'human') {
+						return;
+					}
 					void this.notifications.emit({
 						kind: 'intervention_required',
 						severity: 'critical',
+						recipient,
+						decidingAuthority: authority,
+						escalationDepth: ev.agent.pendingApproval?.escalationDepth ?? 0,
 						title: `Approval Required: ${ev.agent.name}`,
 						message: ev.agent.pendingApproval?.prompt || 'Agent is waiting for user approval',
 						dedupKey: `approval:${ev.agent.id}:${ev.agent.pendingApproval?.id ?? ''}`,
@@ -116,6 +139,8 @@ export class CocrutvCore extends EventEmitter {
 					void this.notifications.emit({
 						kind: 'session_completed',
 						severity: 'info',
+						recipient: 'human',
+						isSubtask: isOrchestratedSubtask,
 						title: `Agent Completed: ${ev.agent.name}`,
 						message: ev.agent.currentTask || 'Session finished',
 						dedupKey: `completed:${ev.agent.id}:${ev.agent.updatedAt}`,
@@ -126,6 +151,9 @@ export class CocrutvCore extends EventEmitter {
 					void this.notifications.emit({
 						kind: 'session_error',
 						severity: 'error',
+						recipient: 'human',
+						isSubtask: isOrchestratedSubtask,
+						unrecoverable: !isOrchestratedSubtask && ev.agent.status === 'blocked',
 						title: `Agent Attention: ${ev.agent.name}`,
 						message: ev.agent.lastError || `Status changed to ${ev.agent.status}`,
 						dedupKey: `error:${ev.agent.id}:${ev.agent.status}`,
@@ -140,6 +168,7 @@ export class CocrutvCore extends EventEmitter {
 					void this.notifications.emit({
 						kind: 'unprotected_file_edit',
 						severity: 'info',
+						recipient: 'human',
 						title: 'Unprotected File Activity Observed',
 						message: `File modified (${path.basename(ev.activity.filePath)}) while ${ev.activity.activeAgents} agent sessions exist in workspace.`,
 						dedupKey: `concurrent:${ev.activity.workspace}`,
@@ -183,9 +212,11 @@ export class CocrutvCore extends EventEmitter {
 							? 'anthropic'
 							: p.id === 'codex'
 								? 'openai'
-								: p.id === 'routatic'
-									? 'opencode'
-									: p.id;
+								: p.id === 'antigravity'
+									? 'google'
+									: p.id === 'routatic'
+										? 'opencode'
+										: p.id;
 					out[mappedProvider] = w ? w.percent : null;
 				}
 				return out;
@@ -193,9 +224,18 @@ export class CocrutvCore extends EventEmitter {
 			onEvent: (ev) => {
 				this.emit('sse', { event: ev.type, data: ev });
 				if (ev.type === 'approval_requested') {
+					const recipient = ev.approval.requestRecipient ?? 'human';
+					const authority = ev.approval.decidingAuthority ?? 'human';
+					// HARD RULE: Requests destined exclusively for orchestrators or agents NEVER page the human user.
+					if (recipient !== 'human' || ev.approval.shouldNotifyUser === false) {
+						return;
+					}
 					void this.notifications.emit({
 						kind: 'intervention_required',
 						severity: 'critical',
+						recipient,
+						decidingAuthority: authority,
+						escalationDepth: ev.approval.humanEscalation?.escalationDepth ?? 0,
 						title: ev.approval.title,
 						message: ev.approval.prompt,
 						dedupKey: `mission-approval:${ev.approval.id}`,
@@ -204,17 +244,24 @@ export class CocrutvCore extends EventEmitter {
 							approvalId: ev.approval.id,
 							missionId: ev.approval.missionId,
 							taskId: ev.approval.taskId,
+							decidingAuthority: authority,
+							requestRecipient: recipient,
 						},
 					});
 				} else if (ev.type === 'mission_completed') {
+					const isFailed = ev.mission.status === 'failed';
 					void this.notifications.emit({
-						kind: 'session_completed',
-						severity: 'info',
-						title: `Mission Completed: ${ev.mission.title}`,
+						kind: isFailed ? 'unrecoverable_blocker' : 'mission_completed',
+						severity: isFailed ? 'error' : 'info',
+						recipient: 'human',
+						unrecoverable: isFailed,
+						title: isFailed
+							? `Mission Blocked: ${ev.mission.title}`
+							: `Mission Completed: ${ev.mission.title}`,
 						message: `Stage: ${ev.mission.stage} (${ev.mission.tasks.length} task(s))`,
 						dedupKey: `mission-done:${ev.mission.id}`,
 						cooldownMs: 10000,
-						payload: { missionId: ev.mission.id },
+						payload: { missionId: ev.mission.id, status: ev.mission.status },
 					});
 				}
 			},
@@ -1353,10 +1400,58 @@ export class CocrutvDaemonServer {
 					return;
 				}
 
-				// Mission Approvals & Human Arbitration endpoints
+				// Mission Approvals, Hierarchical Routing & Internal Decision Audit endpoints
 				if (req.method === 'GET' && pathname === '/api/v1/approvals') {
 					const statusFilter = url.searchParams.get('status') as 'pending' | 'approved' | 'rejected' | 'expired' | null;
-					reply(200, { approvals: this.core.orchestrator.listApprovals(statusFilter ?? undefined, 100) });
+					const recipientFilter = url.searchParams.get('recipient');
+					const all = this.core.orchestrator.listApprovals(statusFilter ?? undefined, 100);
+					const approvals = recipientFilter
+						? all.filter((a) => (a.requestRecipient ?? 'human') === recipientFilter)
+						: all;
+					reply(200, { approvals });
+					return;
+				}
+
+				if (req.method === 'GET' && pathname === '/api/v1/decisions') {
+					const missionId = url.searchParams.get('missionId') ?? undefined;
+					const recipient = url.searchParams.get('recipient') ?? undefined;
+					const limit = Number(url.searchParams.get('limit') || '100');
+					reply(200, {
+						decisions: this.core.orchestrator.listDecisionAudits({
+							missionId,
+							recipient,
+							limit: Number.isFinite(limit) ? Math.min(500, Math.max(1, limit)) : 100,
+						}),
+					});
+					return;
+				}
+
+				if (req.method === 'POST' && pathname === '/api/v1/approvals/request') {
+					const body = await this.readBody(req);
+					const missionId = String(body.missionId || '').trim();
+					const action = String(body.action || 'custom_gate') as SensitiveActionKind | 'arbitration';
+					const prompt = String(body.prompt || '').trim();
+					if (!missionId || !prompt) {
+						reply(400, { error: 'missionId and prompt are required' });
+						return;
+					}
+					const reqRes = this.core.orchestrator.requestHierarchicalAuthorization({
+						missionId,
+						taskId: body.taskId ? String(body.taskId) : undefined,
+						action,
+						title: body.title ? String(body.title) : undefined,
+						prompt,
+						reason: body.reason ? String(body.reason) : prompt,
+						contextSummary: body.contextSummary ? String(body.contextSummary) : undefined,
+						requestedRecipient: body.requestedRecipient ? (String(body.requestedRecipient) as 'human' | 'orchestrator' | 'agent') : undefined,
+						requestedAuthority: body.requestedAuthority ? (String(body.requestedAuthority) as 'human' | 'orchestrator' | 'policy_engine') : undefined,
+						escalationDepth: typeof body.escalationDepth === 'number' ? body.escalationDepth : undefined,
+						parentApprovalId: body.parentApprovalId ? String(body.parentApprovalId) : undefined,
+						escalatedFrom: body.escalatedFrom === 'orchestrator' ? 'orchestrator' : 'agent',
+						requestedWriteScopes: Array.isArray(body.requestedWriteScopes) ? body.requestedWriteScopes.map(String) : undefined,
+						actorId: body.actorId ? String(body.actorId) : undefined,
+					});
+					reply(201, reqRes);
 					return;
 				}
 

@@ -99,6 +99,7 @@ function utilizationColor(pct: number, warnT: number, errT: number): vscode.Them
 const SHORT_TAG: Record<string, string> = {
 	claude: 'CL',
 	codex: 'CX',
+	antigravity: 'AG',
 	routatic: 'OC',
 	copilot: 'CP',
 	direct: 'AP',
@@ -112,7 +113,7 @@ export class StatusBarManager {
 
 	constructor() {
 		this.item = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
-		this.item.command = 'claude-usage-monitor.showPopup';
+		this.item.command = 'ask.showPopup';
 		this.item.show();
 		this.configSub = vscode.workspace.onDidChangeConfiguration((e) => {
 			if (e.affectsConfiguration(CONFIG_SECTION) && this.lastCombined) {

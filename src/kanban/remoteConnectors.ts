@@ -37,7 +37,7 @@ function httpsRequestJson(
 				path: url.pathname + url.search,
 				method,
 				headers: {
-					'User-Agent': 'COCRUTV-Kanban/1.0',
+					'User-Agent': 'ASK-Kanban/1.0',
 					Accept: 'application/json',
 					...(payload ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) } : {}),
 					...headers,
@@ -260,7 +260,7 @@ export class GitHubKanbanConnector implements KanbanConnector {
 				updatedAt: Date.now(),
 			};
 		}
-		const out = await execAsync('gh', ['issue', 'create', '--repo', repo, '--title', title, '--body', 'Created via COCRUTV'], this.getWorkspaceRoot());
+		const out = await execAsync('gh', ['issue', 'create', '--repo', repo, '--title', title, '--body', 'Created via ASK'], this.getWorkspaceRoot());
 		const url = out.trim();
 		const numMatch = url.match(/\/issues\/(\d+)/);
 		return {

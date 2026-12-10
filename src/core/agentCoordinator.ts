@@ -34,6 +34,11 @@ export interface PendingApproval {
 	id: string;
 	prompt: string;
 	requestedAt: number;
+	decidingAuthority?: 'human' | 'orchestrator' | 'policy_engine';
+	requestRecipient?: 'human' | 'orchestrator' | 'agent';
+	delegatedBy?: string;
+	escalationDepth?: number;
+	parentApprovalId?: string;
 	decision?: 'approved' | 'rejected';
 	decidedAt?: number;
 }
@@ -163,6 +168,7 @@ interface AgentCoordinatorOptions {
 const KNOWN_AGENT_EXECUTABLES: Array<{ pattern: RegExp; provider: ProviderId; label: string }> = [
 	{ pattern: /^(?:claude)(?:\.exe)?$/i, provider: 'claude', label: 'Claude Code' },
 	{ pattern: /^(?:codex)(?:\.exe)?$/i, provider: 'codex', label: 'Codex CLI' },
+	{ pattern: /^(?:agy|antigravity)(?:\.exe)?$/i, provider: 'antigravity', label: 'Antigravity CLI' },
 	{ pattern: /^(?:routatic-proxy|oc-go-cc|opencode)(?:\.exe)?$/i, provider: 'routatic', label: 'OpenCode / routatic' },
 	{ pattern: /^(?:github-copilot|copilot-language-server)(?:\.exe)?$/i, provider: 'copilot', label: 'GitHub Copilot' },
 ];
@@ -218,7 +224,7 @@ function splitFirstArgvToken(cmd: string): { exe: string; rest: string } {
 
 function matchAgentProcess(procName: string, cmd: string): { provider: ProviderId; label: string } | null {
 	if (
-		/cocrutv/i.test(cmd) ||
+		/(?:cocrutv|ask-mcp|ask\.cjs)/i.test(cmd) ||
 		/Win32_Process/i.test(cmd) ||
 		/--type=(?:renderer|gpu-process|utility|crashpad-handler|zygote|broker)/i.test(cmd)
 	) {
@@ -719,11 +725,26 @@ export class AgentCoordinator {
 		return count;
 	}
 
-	requestApproval(agentId: string, prompt: string): AgentSession {
+	requestApproval(
+		agentId: string,
+		prompt: string,
+		routing?: {
+			decidingAuthority?: PendingApproval['decidingAuthority'];
+			requestRecipient?: PendingApproval['requestRecipient'];
+			delegatedBy?: string;
+			escalationDepth?: number;
+			parentApprovalId?: string;
+		},
+	): AgentSession {
 		const approval: PendingApproval = {
 			id: randomUUID(),
 			prompt,
 			requestedAt: Date.now(),
+			decidingAuthority: routing?.decidingAuthority ?? 'human',
+			requestRecipient: routing?.requestRecipient ?? 'human',
+			delegatedBy: routing?.delegatedBy,
+			escalationDepth: routing?.escalationDepth ?? 0,
+			parentApprovalId: routing?.parentApprovalId,
 		};
 		return this.registerOrUpdateAgent({
 			id: agentId,

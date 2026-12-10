@@ -41,43 +41,46 @@ export async function run(): Promise<void> {
 	assert.ok(typeof vscode.extensions?.getExtension === 'function', 'Expected real vscode.extensions API');
 
 	const ext = vscode.extensions.getExtension<ExtensionInspectionApi>(
-		'ProjetResurgence.claude-opencode-usage-tracker',
+		'annonywolfroda.ask-agent-supervision-kernel',
 	);
-	assert.ok(ext, 'COCRUTV extension should be discovered in Extension Development Host');
+	assert.ok(ext, 'ASK extension should be discovered in Extension Development Host');
 
 	const api = await ext.activate();
 	assert.ok(api && api.core && api.statusBar && api.panel, 'Extension activate() should return inspection API');
 
-	// 2. Verify all contributed commands are registered
+	// 2. Verify all canonical ASK commands (and temporary legacy compatibility aliases) are registered
 	const allCommands = await vscode.commands.getCommands(true);
 	const expectedCommands = [
-		'claude-usage-monitor.showPopup',
+		'ask.showPopup',
+		'ask.refresh',
+		'ask.toggleProviders',
+		'ask.editMappings',
+		'ask.openSettings',
+		'ask.releaseAllLocks',
+		'ask.syncKanban',
+		'ask.copyMcpConfig',
+		'ask.startDaemon',
+		'ask.runDoctor',
+		'ask.configureIntegration',
+		'ask.createMission',
+		'ask.selectProfile',
+		'ask.setNotificationProfile',
+		// Temporary invisible compatibility alias check
 		'claude-usage-monitor.refresh',
-		'claude-usage-monitor.toggleProviders',
-		'claude-usage-monitor.editMappings',
-		'claude-usage-monitor.openSettings',
-		'claude-usage-monitor.releaseAllLocks',
-		'claude-usage-monitor.syncKanban',
-		'claude-usage-monitor.copyMcpConfig',
-		'claude-usage-monitor.startDaemon',
-		'claude-usage-monitor.runDoctor',
-		'claude-usage-monitor.configureIntegration',
-		'claude-usage-monitor.createMission',
-		'claude-usage-monitor.selectProfile',
 	];
 	for (const cmd of expectedCommands) {
 		assert.ok(allCommands.includes(cmd), `Expected registered VS Code command: ${cmd}`);
 	}
 
 	// 3. Verify refresh + StatusBar display
-	await vscode.commands.executeCommand('claude-usage-monitor.refresh');
+	await vscode.commands.executeCommand('ask.refresh');
 	const sbText = api.statusBar.getText();
 	const sbTooltip = api.statusBar.getTooltip();
 	assert.ok(sbText.includes('$(claude-icon)'), `Status bar text should contain icon: ${sbText}`);
 	assert.ok(sbTooltip.length > 10, `Status bar tooltip should be populated: ${sbTooltip}`);
 
 	// 4. Verify Webview Panel creation, HTML shell, real Webview ready handshake & simulated user interactions
-	await vscode.commands.executeCommand('claude-usage-monitor.showPopup');
+	await vscode.commands.executeCommand('ask.showPopup');
 	assert.strictEqual(api.panel.isVisible(), true, 'UsagePanel webview should be visible');
 	const html = api.panel.getHtml();
 	assert.ok(html.includes('ASK — Agent Supervision Kernel'), 'Webview HTML should contain ASK title');
@@ -129,11 +132,14 @@ export async function run(): Promise<void> {
 	);
 	const wsRootForProfile = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
 	assert.ok(wsRootForProfile, 'Expected workspace root for profile sync');
-	await vscode.commands.executeCommand('claude-usage-monitor.selectProfile', 'minimal');
+	await vscode.commands.executeCommand('ask.selectProfile', 'minimal');
 	assert.ok(
 		fs.existsSync(path.join(wsRootForProfile, '.ask-kit-state.json')),
 		'selectProfile command should sync profile state to workspace',
 	);
+
+	// Exercise notification profile switching command
+	await vscode.commands.executeCommand('ask.setNotificationProfile', 'autonomous');
 
 	// Exercise Agent approval & Notifications inside Extension Host
 	api.core.agents.registerOrUpdateAgent({
@@ -167,11 +173,11 @@ export async function run(): Promise<void> {
 		immediate: true,
 	});
 	assert.strictEqual(api.core.locks.listActiveLocks().length, 1);
-	await vscode.commands.executeCommand('claude-usage-monitor.releaseAllLocks');
+	await vscode.commands.executeCommand('ask.releaseAllLocks');
 	assert.strictEqual(api.core.locks.listActiveLocks().length, 0);
 
 	// 5. Verify embedded Core Daemon responds over HTTP with Bearer token
-	await vscode.commands.executeCommand('claude-usage-monitor.startDaemon');
+	await vscode.commands.executeCommand('ask.startDaemon');
 	// Wait briefly if daemon started asynchronously
 	for (let i = 0; i < 15 && !api.getDaemonUrl(); i++) {
 		await new Promise((r) => setTimeout(r, 150));
@@ -184,20 +190,20 @@ export async function run(): Promise<void> {
 
 	// 6. Verify Doctor and Safe Integration commands (Apply + Rollback in isolated temp workspace)
 	const doctorReport = (await vscode.commands.executeCommand(
-		'claude-usage-monitor.runDoctor',
+		'ask.runDoctor',
 		true,
 	)) as DoctorReport;
 	assert.ok(doctorReport && Array.isArray(doctorReport.checks) && doctorReport.checks.length >= 5);
 
 	const wsRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
 	assert.ok(wsRoot, 'Expected isolated temp workspace opened in Extension Host');
-	await vscode.commands.executeCommand('claude-usage-monitor.configureIntegration', 'apply-workspace');
+	await vscode.commands.executeCommand('ask.configureIntegration', 'apply-workspace');
 	assert.ok(fs.existsSync(path.join(wsRoot, '.claude', 'settings.json')), 'Workspace Claude hook created');
 	assert.ok(fs.existsSync(path.join(wsRoot, '.mcp.json')), 'Workspace Claude MCP created');
 	assert.ok(fs.existsSync(path.join(wsRoot, '.codex', 'hooks.json')), 'Workspace Codex hook created');
 	assert.ok(fs.existsSync(path.join(wsRoot, '.codex', 'config.toml')), 'Workspace Codex MCP created');
 
-	await vscode.commands.executeCommand('claude-usage-monitor.configureIntegration', 'rollback-latest');
+	await vscode.commands.executeCommand('ask.configureIntegration', 'rollback-latest');
 	assert.strictEqual(
 		fs.existsSync(path.join(wsRoot, '.claude', 'settings.json')),
 		false,
@@ -206,5 +212,5 @@ export async function run(): Promise<void> {
 
 	// Clean up webview before closing host
 	api.panel.dispose();
-	console.log('[COCRUTV Extension Host Suite] All assertions passed cleanly.');
+	console.log('[ASK Extension Host Suite] All assertions passed cleanly.');
 }

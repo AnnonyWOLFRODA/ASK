@@ -7,7 +7,7 @@ import type { ProviderState } from '../registry';
 import type { AgentSession } from './agentCoordinator';
 import type { StateStore, StoredFinding } from './stateStore';
 
-export type ModelCompatibility = 'claude' | 'codex' | 'opencode' | 'copilot' | 'api';
+export type ModelCompatibility = 'claude' | 'codex' | 'opencode' | 'copilot' | 'antigravity' | 'api';
 
 export interface DiscoveredModelInfo {
 	id: string;
@@ -39,7 +39,7 @@ function inferModelProviderMeta(modelId: string): { provider: string; compatibil
 		return { provider: 'OpenAI / Codex', compatibility: ['codex'] };
 	}
 	if (lower.includes('gemini')) {
-		return { provider: 'Google', compatibility: ['opencode', 'api'] };
+		return { provider: 'Google', compatibility: ['antigravity', 'opencode', 'api'] };
 	}
 	if (
 		lower.includes('deepseek') ||

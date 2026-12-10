@@ -1,6 +1,7 @@
 import { loadCoreConfig, windowPreference, type AggregateMode, type ColorSource, type CoreConfig } from './core/config';
 import type { QuotaPredictor } from './core/predictor';
 import type { StateStore } from './core/stateStore';
+import { AntigravityProvider } from './providers/antigravity';
 import { ClaudeProvider } from './providers/claude';
 import { CodexProvider } from './providers/codex';
 import { CopilotProvider } from './providers/copilot';
@@ -69,6 +70,7 @@ export class ProviderRegistry {
 		this.providers = [
 			new ClaudeProvider(),
 			new CodexProvider(() => this.getConfig().codexPath, extensionVersion),
+			new AntigravityProvider(() => this.getConfig().antigravityPath),
 			new CopilotProvider(() => this.getConfig().copilotToken, opts.copilotTokenResolver),
 			this.routatic,
 			new DirectApisProvider(

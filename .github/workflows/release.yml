@@ -54,13 +54,13 @@ jobs:
           fi
 
       - name: Package .vsix
-        run: npx --yes @vscode/vsce package --no-dependencies --out "claude-opencode-usage-tracker-${VERSION}.vsix"
+        run: npx --yes @vscode/vsce package --no-dependencies --out "ask-agent-supervision-kernel-${VERSION}.vsix"
 
       - name: Verify .vsix integrity & SHA-256
         run: |
-          ls -lh "claude-opencode-usage-tracker-${VERSION}.vsix"
-          sha256sum "claude-opencode-usage-tracker-${VERSION}.vsix" > "claude-opencode-usage-tracker-${VERSION}.vsix.sha256"
-          cat "claude-opencode-usage-tracker-${VERSION}.vsix.sha256"
+          ls -lh "ask-agent-supervision-kernel-${VERSION}.vsix"
+          sha256sum "ask-agent-supervision-kernel-${VERSION}.vsix" > "ask-agent-supervision-kernel-${VERSION}.vsix.sha256"
+          cat "ask-agent-supervision-kernel-${VERSION}.vsix.sha256"
 
       - name: Extract release notes from CHANGELOG
         run: |
@@ -79,14 +79,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # A tag like v4.0.0-rc1 publishes without becoming "Latest".
+          # A tag like v5.0.0-rc1 publishes without becoming "Latest".
           case "$VERSION" in
             *-*) PRERELEASE=--prerelease ;;
             *)   PRERELEASE= ;;
           esac
           gh release create "$GITHUB_REF_NAME" \
-            "claude-opencode-usage-tracker-${VERSION}.vsix" \
-            "claude-opencode-usage-tracker-${VERSION}.vsix.sha256" \
+            "ask-agent-supervision-kernel-${VERSION}.vsix" \
+            "ask-agent-supervision-kernel-${VERSION}.vsix.sha256" \
             --title "ASK $GITHUB_REF_NAME" \
             --notes-file release-notes.md \
             --verify-tag $PRERELEASE
@@ -97,7 +97,7 @@ jobs:
           VSCE_PAT: ${{ secrets.VSCE_PAT }}
         run: |
           if [ -n "$VSCE_PAT" ]; then
-            npx --yes @vscode/vsce publish --packagePath "claude-opencode-usage-tracker-${VERSION}.vsix" -p "$VSCE_PAT"
+            npx --yes @vscode/vsce publish --packagePath "ask-agent-supervision-kernel-${VERSION}.vsix" -p "$VSCE_PAT"
           else
             echo "VSCE_PAT secret not configured — skipping Visual Studio Marketplace publish (VSIX is attached to GitHub Release)."
           fi

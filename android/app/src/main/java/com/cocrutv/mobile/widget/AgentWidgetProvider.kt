@@ -48,7 +48,7 @@ class AgentWidgetProvider : AppWidgetProvider() {
         private fun updateAll(context: Context, mgr: AppWidgetManager, ids: IntArray) {
             val prefs = ConfigPrefs(context)
             val cached = prefs.cachedStatusJson
-            var body = "Open COCRUTV to connect"
+            var body = "Open ASK to connect"
             var locksLabel = "0 locks"
             var topAgentId: String? = null
 

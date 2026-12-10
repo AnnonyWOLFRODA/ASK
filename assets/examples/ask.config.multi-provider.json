@@ -25,6 +25,17 @@
       "capabilities": ["code_edit", "shell_exec", "reasoning", "review", "audit", "testing", "git_ops", "fast_triage"],
       "sandboxMode": "workspace-write"
     },
+    "antigravity-cli": {
+      "id": "antigravity-cli",
+      "provider": "google",
+      "label": "Antigravity CLI (agy)",
+      "enabled": true,
+      "defaultModel": "auto",
+      "defaultEffort": "medium",
+      "maxConcurrency": 2,
+      "capabilities": ["code_edit", "shell_exec", "reasoning", "review", "audit", "testing", "long_context"],
+      "sandboxMode": "workspace-write"
+    },
     "gemini-cli": {
       "id": "gemini-cli",
       "provider": "google",
@@ -149,5 +160,26 @@
     "blockedCommandPatterns": [],
     "requireIndependentAuditor": true,
     "forbidTestWeakening": true
+  },
+  "delegation": {
+    "allowedActions": ["scope_expansion", "custom_gate"],
+    "neverDelegateActions": [
+      "git_push",
+      "merge_to_main",
+      "release_publish",
+      "destructive_fs",
+      "credential_access",
+      "schema_migration"
+    ],
+    "maxDepth": 2,
+    "allowedWriteScopes": []
+  },
+  "notifications": {
+    "profile": "autonomous",
+    "desktop": true,
+    "ntfy": true,
+    "android": true,
+    "notifyOnMissionComplete": true,
+    "suppressInternalAgentRequests": true
   }
 }

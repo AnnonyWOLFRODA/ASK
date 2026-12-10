@@ -58,7 +58,7 @@ class QuotaWidgetProvider : AppWidgetProvider() {
                     "Cached state unreadable"
                 }
             } else {
-                "Open COCRUTV to connect"
+                "Open ASK to connect"
             }
 
             val openIntent = PendingIntent.getActivity(

@@ -26,9 +26,9 @@ export interface McpToolDefinition {
 
 const MCP_PROTOCOL_VERSION = '2024-11-05';
 
-export const COCRUTV_MCP_TOOLS: McpToolDefinition[] = [
+export const ASK_MCP_TOOLS: McpToolDefinition[] = [
 	{
-		name: 'cocrutv_get_quotas',
+		name: 'ask_get_quotas',
 		description:
 			'Returns current AI provider quota utilization, reset countdowns, burn-rate predictions, and the recommended assistant with the most available quota headroom.',
 		inputSchema: {
@@ -42,7 +42,7 @@ export const COCRUTV_MCP_TOOLS: McpToolDefinition[] = [
 		},
 	},
 	{
-		name: 'cocrutv_acquire_lock',
+		name: 'ask_acquire_lock',
 		description:
 			'Acquires an exclusive anti-collision lease on a file or module path with adaptive 300-350ms debounce and returns a monotonic fencingToken.',
 		inputSchema: {
@@ -59,7 +59,7 @@ export const COCRUTV_MCP_TOOLS: McpToolDefinition[] = [
 		},
 	},
 	{
-		name: 'cocrutv_release_lock',
+		name: 'ask_release_lock',
 		description: 'Releases an active lock held by an agent on a file or module path.',
 		inputSchema: {
 			type: 'object',
@@ -73,7 +73,7 @@ export const COCRUTV_MCP_TOOLS: McpToolDefinition[] = [
 		},
 	},
 	{
-		name: 'cocrutv_heartbeat_lock',
+		name: 'ask_heartbeat_lock',
 		description: 'Renews the lease expiration of an active resource lock.',
 		inputSchema: {
 			type: 'object',
@@ -88,7 +88,7 @@ export const COCRUTV_MCP_TOOLS: McpToolDefinition[] = [
 		},
 	},
 	{
-		name: 'cocrutv_check_lock',
+		name: 'ask_check_lock',
 		description: 'Checks whether an agent is allowed to modify a path (enforces active leases, directory locks, and fencing tokens).',
 		inputSchema: {
 			type: 'object',
@@ -102,7 +102,7 @@ export const COCRUTV_MCP_TOOLS: McpToolDefinition[] = [
 		},
 	},
 	{
-		name: 'cocrutv_guarded_write',
+		name: 'ask_guarded_write',
 		description:
 			'Writes a file inside the workspace ONLY if lock ownership and fencing token validation pass (auto-acquires lock with anti-collision debounce when unlocked).',
 		inputSchema: {
@@ -122,9 +122,9 @@ export const COCRUTV_MCP_TOOLS: McpToolDefinition[] = [
 		},
 	},
 	{
-		name: 'cocrutv_get_project_context',
+		name: 'ask_get_project_context',
 		description:
-			'Queries shared findings, recent file analyses, task links, and regression diagnostics stored in the COCRUTV Project Graph.',
+			'Queries shared findings, recent file analyses, task links, and regression diagnostics stored in the ASK Project Graph.',
 		inputSchema: {
 			type: 'object',
 			properties: {
@@ -134,7 +134,7 @@ export const COCRUTV_MCP_TOOLS: McpToolDefinition[] = [
 		},
 	},
 	{
-		name: 'cocrutv_post_agent_result',
+		name: 'ask_post_agent_result',
 		description:
 			'Shares an agent analysis finding or task completion summary (and optionally transitions the linked Kanban ticket to in_review or in_progress).',
 		inputSchema: {
@@ -144,7 +144,7 @@ export const COCRUTV_MCP_TOOLS: McpToolDefinition[] = [
 				agentId: { type: 'string' },
 				provider: { type: 'string' },
 				workspace: { type: 'string' },
-				taskId: { type: 'string', description: 'Optional Kanban task ID (e.g. COCRU-12 or GH-42)' },
+				taskId: { type: 'string', description: 'Optional Kanban task ID (e.g. ASK-12 or GH-42)' },
 				title: { type: 'string' },
 				summary: { type: 'string' },
 				files: { type: 'array', items: { type: 'string' } },
@@ -156,7 +156,7 @@ export const COCRUTV_MCP_TOOLS: McpToolDefinition[] = [
 		},
 	},
 	{
-		name: 'cocrutv_report_status',
+		name: 'ask_report_status',
 		description:
 			'Reports live agent status (thinking, executing_tool, waiting_approval, blocked, completed, error) for VS Code and Android mobile supervision.',
 		inputSchema: {
@@ -180,20 +180,21 @@ export const COCRUTV_MCP_TOOLS: McpToolDefinition[] = [
 		},
 	},
 	{
-		name: 'cocrutv_request_approval',
+		name: 'ask_request_approval',
 		description:
-			'Submits a human-in-the-loop approval prompt (visible in VS Code and Android mobile app) or checks the user decision for a pending request.',
+			'Submits a hierarchical approval prompt routed to human or orchestrator authority (enforcing anti-privilege-escalation) or checks decision status.',
 		inputSchema: {
 			type: 'object',
 			required: ['agentId', 'prompt'],
 			properties: {
 				agentId: { type: 'string' },
 				prompt: { type: 'string' },
+				recipient: { type: 'string', enum: ['human', 'orchestrator', 'agent'] },
 			},
 		},
 	},
 	{
-		name: 'cocrutv_get_active_tasks',
+		name: 'ask_get_active_tasks',
 		description: 'Lists Kanban tasks synced across local kanban.md and connected GitHub/Linear/Notion boards.',
 		inputSchema: {
 			type: 'object',
@@ -204,7 +205,7 @@ export const COCRUTV_MCP_TOOLS: McpToolDefinition[] = [
 		},
 	},
 	{
-		name: 'cocrutv_compress_context',
+		name: 'ask_compress_context',
 		description:
 			'Compresses verbose stack traces or git diffs via the local LLM / heuristic optimizer to save cloud tokens.',
 		inputSchema: {
@@ -291,11 +292,26 @@ export const COCRUTV_MCP_TOOLS: McpToolDefinition[] = [
 		inputSchema: {
 			type: 'object',
 			properties: {
-				status: { type: 'string', enum: ['pending', 'approved', 'rejected'] },
+				status: { type: 'string', enum: ['pending', 'approved', 'rejected', 'expired'] },
+			},
+		},
+	},
+	{
+		name: 'ask_list_decisions',
+		description: 'Lists the full persistent audit history of internal orchestrator and human authorization decisions without emitting notifications.',
+		inputSchema: {
+			type: 'object',
+			properties: {
+				missionId: { type: 'string' },
+				recipient: { type: 'string', enum: ['human', 'orchestrator', 'agent'] },
+				limit: { type: 'number' },
 			},
 		},
 	},
 ];
+
+/** @deprecated Temporary compatibility alias — use `ASK_MCP_TOOLS`. */
+export const COCRUTV_MCP_TOOLS = ASK_MCP_TOOLS;
 
 export class McpServer {
 	constructor(private readonly core: CocrutvCore) {}
@@ -320,7 +336,7 @@ export class McpServer {
 								resources: { subscribe: false, listChanged: false },
 							},
 							serverInfo: {
-								name: 'cocrutv-mcp',
+								name: 'ask-mcp',
 								version: this.core.version,
 							},
 						},
@@ -330,7 +346,7 @@ export class McpServer {
 					return { jsonrpc: '2.0', id, result: {} };
 
 				case 'tools/list':
-					return { jsonrpc: '2.0', id, result: { tools: COCRUTV_MCP_TOOLS } };
+					return { jsonrpc: '2.0', id, result: { tools: ASK_MCP_TOOLS } };
 
 				case 'tools/call': {
 					const name = String(req.params?.name ?? '');
@@ -369,27 +385,27 @@ export class McpServer {
 						result: {
 							resources: [
 								{
-									uri: 'cocrutv://quotas/status',
+									uri: 'ask://quotas/status',
 									name: 'AI Provider Quotas & Predictions',
 									mimeType: 'application/json',
 								},
 								{
-									uri: 'cocrutv://locks/active',
+									uri: 'ask://locks/active',
 									name: 'Active Resource Locks',
 									mimeType: 'application/json',
 								},
 								{
-									uri: 'cocrutv://agents/active',
+									uri: 'ask://agents/active',
 									name: 'Active Coding Agents',
 									mimeType: 'application/json',
 								},
 								{
-									uri: 'cocrutv://kanban/board',
+									uri: 'ask://kanban/board',
 									name: 'Synced Kanban Tasks',
 									mimeType: 'application/json',
 								},
 								{
-									uri: 'cocrutv://graph/summary',
+									uri: 'ask://graph/summary',
 									name: 'Project Context Graph Summary',
 									mimeType: 'application/json',
 								},
@@ -406,6 +422,11 @@ export class McpServer {
 								{
 									uri: 'ask://approvals/pending',
 									name: 'ASK Pending Human Approvals',
+									mimeType: 'application/json',
+								},
+								{
+									uri: 'ask://decisions/audit',
+									name: 'ASK Internal & Human Decision Audit History',
 									mimeType: 'application/json',
 								},
 							],
@@ -443,9 +464,11 @@ export class McpServer {
 		}
 	}
 
-	private async readResource(uri: string): Promise<unknown> {
+	private async readResource(rawUri: string): Promise<unknown> {
+		// Temporary invisible compatibility alias: accept legacy `cocrutv://` URIs seamlessly
+		const uri = rawUri.startsWith('cocrutv://') ? `ask://${rawUri.slice('cocrutv://'.length)}` : rawUri;
 		switch (uri) {
-			case 'cocrutv://quotas/status': {
+			case 'ask://quotas/status': {
 				const combined = this.core.getCombinedState();
 				return {
 					aggregate: combined.aggregate,
@@ -456,13 +479,13 @@ export class McpServer {
 					),
 				};
 			}
-			case 'cocrutv://locks/active':
+			case 'ask://locks/active':
 				return this.core.locks.listActiveLocks();
-			case 'cocrutv://agents/active':
+			case 'ask://agents/active':
 				return this.core.agents.listAgents(true);
-			case 'cocrutv://kanban/board':
+			case 'ask://kanban/board':
 				return (await this.core.kanban.syncAll()).tasks;
-			case 'cocrutv://graph/summary':
+			case 'ask://graph/summary':
 				return this.core.graph.getSummary(
 					this.core.getCombinedState().providers,
 					this.core.agents.listAgents(false),
@@ -473,14 +496,18 @@ export class McpServer {
 				return this.core.peers.listPeers();
 			case 'ask://approvals/pending':
 				return this.core.orchestrator.listApprovals('pending', 50);
+			case 'ask://decisions/audit':
+				return this.core.orchestrator.listDecisionAudits({ limit: 100 });
 			default:
-				throw new Error(`Unknown resource URI: ${uri}`);
+				throw new Error(`Unknown resource URI: ${rawUri}`);
 		}
 	}
 
-	private async callTool(name: string, args: Record<string, unknown>): Promise<unknown> {
+	private async callTool(rawName: string, args: Record<string, unknown>): Promise<unknown> {
+		// Temporary invisible compatibility alias: normalize legacy `cocrutv_*` tool names to `ask_*`
+		const name = rawName.startsWith('cocrutv_') ? `ask_${rawName.slice('cocrutv_'.length)}` : rawName;
 		switch (name) {
-			case 'cocrutv_get_quotas': {
+			case 'ask_get_quotas': {
 				if (args.refresh) {
 					await this.core.refresh();
 				}
@@ -507,7 +534,7 @@ export class McpServer {
 				};
 			}
 
-			case 'cocrutv_acquire_lock':
+			case 'ask_acquire_lock':
 				return this.core.locks.acquireLock({
 					path: String(args.path ?? ''),
 					agentId: String(args.agentId ?? ''),
@@ -518,7 +545,7 @@ export class McpServer {
 					immediate: typeof args.immediate === 'boolean' ? args.immediate : undefined,
 				});
 
-			case 'cocrutv_release_lock':
+			case 'ask_release_lock':
 				return this.core.locks.releaseLock(
 					String(args.path ?? ''),
 					String(args.agentId ?? ''),
@@ -526,7 +553,7 @@ export class McpServer {
 					args.workspace ? String(args.workspace) : this.core.getConfig().workspaceRoot,
 				);
 
-			case 'cocrutv_heartbeat_lock':
+			case 'ask_heartbeat_lock':
 				return this.core.locks.heartbeat(
 					String(args.path ?? ''),
 					String(args.agentId ?? ''),
@@ -535,7 +562,7 @@ export class McpServer {
 					args.workspace ? String(args.workspace) : this.core.getConfig().workspaceRoot,
 				);
 
-			case 'cocrutv_check_lock':
+			case 'ask_check_lock':
 				return this.core.locks.checkWriteAccess(
 					String(args.path ?? ''),
 					String(args.agentId ?? ''),
@@ -543,7 +570,7 @@ export class McpServer {
 					args.workspace ? String(args.workspace) : this.core.getConfig().workspaceRoot,
 				);
 
-			case 'cocrutv_guarded_write': {
+			case 'ask_guarded_write': {
 				const rawPath = String(args.path ?? '').trim();
 				const agentId = String(args.agentId ?? '').trim();
 				const content = String(args.content ?? '');
@@ -600,7 +627,7 @@ export class McpServer {
 				}
 
 				fs.mkdirSync(path.dirname(absTarget), { recursive: true });
-				const tmpTarget = `${absTarget}.cocrutv-tmp-${process.pid}`;
+				const tmpTarget = `${absTarget}.ask-tmp-${process.pid}`;
 				fs.writeFileSync(tmpTarget, content, 'utf-8');
 				fs.renameSync(tmpTarget, absTarget);
 
@@ -625,7 +652,7 @@ export class McpServer {
 				};
 			}
 
-			case 'cocrutv_get_project_context': {
+			case 'ask_get_project_context': {
 				const query = String(args.query ?? '');
 				const workspace = args.workspace ? String(args.workspace) : undefined;
 				return {
@@ -635,7 +662,7 @@ export class McpServer {
 				};
 			}
 
-			case 'cocrutv_post_agent_result': {
+			case 'ask_post_agent_result': {
 				const agentId = String(args.agentId ?? '');
 				const workspace = String(args.workspace ?? this.core.getConfig().workspaceRoot);
 				const files = Array.isArray(args.files) ? args.files.map(String) : [];
@@ -683,7 +710,7 @@ export class McpServer {
 				return { finding, kanbanUpdate };
 			}
 
-			case 'cocrutv_report_status': {
+			case 'ask_report_status': {
 				const st = String(args.status ?? 'thinking') as never;
 				return this.core.agents.registerOrUpdateAgent({
 					id: String(args.agentId ?? ''),
@@ -702,9 +729,11 @@ export class McpServer {
 				});
 			}
 
-			case 'cocrutv_request_approval': {
+			case 'ask_request_approval': {
 				const agentId = String(args.agentId ?? '');
 				const prompt = String(args.prompt ?? 'Approval requested');
+				const recipient =
+					args.recipient === 'orchestrator' || args.recipient === 'agent' ? args.recipient : 'human';
 				const existing = this.core.agents.getAgent(agentId);
 				if (
 					existing?.pendingApproval?.decision &&
@@ -716,16 +745,20 @@ export class McpServer {
 						agent: existing,
 					};
 				}
-				const agent = this.core.agents.requestApproval(agentId, prompt);
+				const agent = this.core.agents.requestApproval(agentId, prompt, {
+					requestRecipient: recipient,
+					decidingAuthority: recipient === 'human' ? 'human' : 'orchestrator',
+				});
 				return {
 					decided: false,
 					status: 'waiting_approval',
 					approvalId: agent.pendingApproval?.id,
+					requestRecipient: recipient,
 					agent,
 				};
 			}
 
-			case 'cocrutv_get_active_tasks': {
+			case 'ask_get_active_tasks': {
 				const sync = args.sync !== false;
 				const board = sync ? await this.core.kanban.syncAll() : { tasks: this.core.kanban.getCachedTasks(), connectors: this.core.kanban.getConnectorStatus() };
 				const filterStatus = args.status ? (String(args.status) as KanbanStatus) : null;
@@ -735,7 +768,7 @@ export class McpServer {
 				};
 			}
 
-			case 'cocrutv_compress_context': {
+			case 'ask_compress_context': {
 				const kind = String(args.kind ?? 'error_log');
 				const content = String(args.content ?? '');
 				if (kind === 'git_diff') {
@@ -809,13 +842,22 @@ export class McpServer {
 			case 'ask_list_approvals':
 				return {
 					approvals: this.core.orchestrator.listApprovals(
-						args.status ? (String(args.status) as 'pending' | 'approved' | 'rejected') : undefined,
+						args.status ? (String(args.status) as 'pending' | 'approved' | 'rejected' | 'expired') : undefined,
 						50,
 					),
 				};
 
+			case 'ask_list_decisions':
+				return {
+					decisions: this.core.orchestrator.listDecisionAudits({
+						missionId: args.missionId ? String(args.missionId) : undefined,
+						recipient: args.recipient ? String(args.recipient) : undefined,
+						limit: typeof args.limit === 'number' ? args.limit : 100,
+					}),
+				};
+
 			default:
-				throw new Error(`Unknown tool: ${name}`);
+				throw new Error(`Unknown tool: ${rawName}`);
 		}
 	}
 

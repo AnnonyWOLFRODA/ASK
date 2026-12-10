@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased (Proposed: 5.0.0)
+
+### Hierarchical Notifications, Definitive ASK Identity & Antigravity Provider Qualification
+
+- **Hierarchical authorizations & notification profiles (`policyConfig.ts`, `orchestrator.ts`, `notificationHub.ts`, `stateStore.ts`, `daemon.ts`, `SupervisionService.kt`).**
+  - Explicitly distinguishes `decidingAuthority` (`human | orchestrator | policy_engine`), `requestRecipient` (`human | orchestrator | agent`), `delegationScope`, `humanEscalation`, and `notificationPolicy`.
+  - Enforces the hard invariant that requests routed exclusively to an orchestrator or another agent NEVER wake the user on Desktop, VS Code, `ntfy`, or Android — while logging every internal and human decision in a persistent SQLite `decision_audit` table (`ask decisions list`, `GET /api/v1/decisions`, MCP `ask_list_decisions`).
+  - Adds configurable global & per-project notification profiles (`autonomous`, `balanced`, `debug`) via `ask notifications profile`, VS Code `ask.notifications.profile` / `ask.setNotificationProfile`, and `ask.config.json`. Under `autonomous`, only indispensable human approvals, unrecoverable blockers, critical events/quota exhaustion, and mission completions notify the user.
+  - Enforces anti-privilege-escalation: delegated scopes can never exceed user-granted rights, non-delegatable actions (`git_push`, `merge_to_main`, `release_publish`, `destructive_fs`, `credential_access`, `schema_migration`) always escalate to a human, nested delegation exceeding `maxDepth` or `allowedWriteScopes` escalates automatically, and peer/agent actors are rejected on human-only approvals.
+  - Fixes the v4.0.1 double-notification issue between `AgentCoordinator` and `MissionOrchestrator`.
+- **Definitive product identity (`COCRUTV` → `ASK — Agent Supervision Kernel`).**
+  - Canonicalizes VS Code extension ID (`annonywolfroda.ask-agent-supervision-kernel`), commands (`ask.*`), settings (`ask.*`), SecretStorage (`ask.secret.*`), CLI (`ask`, `ask-mcp`), MCP (`ask-mcp`, `ask_*`, `ask://`), VSIX artifacts (`ask-agent-supervision-kernel-<ver>.vsix`), data directory (`~/.ask`), env vars (`ASK_*`), and Android UI/notification channels (`ask_*`).
+  - Adds safe, non-destructive, idempotent legacy home migration (`ask migrate [--dry-run]`, `migrateLegacyHomeDir()`) preserving `~/.cocrutv` for instant rollback, plus invisible temporary compatibility aliases documented in [docs/MIGRATION_AND_RENAME.md](docs/MIGRATION_AND_RENAME.md).
+- **Google Antigravity CLI (`agy`) provider & adapter qualification (`providers/antigravity.ts`, `providerAdapters.ts`, `registry.ts`, `integrationManager.ts`).**
+  - Adds official `AntigravityProvider` reading verified 5h/weekly quotas via `agy usage --json` (≥ v1.5.22) with honest `unknown` fallback on older CLIs.
+  - Adds `AntigravityCliAdapter` (`antigravity-cli`) using official headless `agy --print --output-format json --mode plan|accept-edits --sandbox --model ... --effort ...`, session resume (`--conversation`), and pre-execution `denied_actions` reporting. Empirically live-qualified in WSL across all 9 axes.
+- **Distributed Workers Backlog Study (`docs/DISTRIBUTED_WORKERS_STUDY.md`).**
+  - Architecture study (design-only, not implemented) covering remote Windows/WSL/Linux/macOS workers, mutual authentication, declared capabilities, distributed quota telemetry, local secret isolation, Git bundle/patch transport, crash/partition fencing, and zero-inbound network security.
+
 ## 4.0.1
 
 ### Security Boundary Hardening, Intelligent Planning & Qualification Fixes

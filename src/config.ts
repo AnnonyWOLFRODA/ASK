@@ -6,81 +6,114 @@ import {
 	type AggregateMode,
 	type ColorSource,
 	type CoreConfig,
+	type NotificationProfileMode,
 	type StatusBarMode,
 } from './core/config';
 import type { ProviderId } from './providers/types';
 
-export const CONFIG_SECTION = 'claude-usage-monitor';
+export const CONFIG_SECTION = 'ask';
+/** Temporary invisible compatibility section for pre-rename VS Code settings. */
+export const LEGACY_CONFIG_SECTION = 'claude-usage-monitor';
 
-export type { AggregateMode, ColorSource, StatusBarMode };
+export type { AggregateMode, ColorSource, NotificationProfileMode, StatusBarMode };
 export type ExtensionConfig = CoreConfig;
 
+function readSettingWithLegacyFallback<T>(
+	askCfg: vscode.WorkspaceConfiguration,
+	legacyCfg: vscode.WorkspaceConfiguration,
+	key: string,
+	fallback: T,
+): T {
+	const askInspect = askCfg.inspect<T>(key);
+	const askExplicit =
+		askInspect?.workspaceFolderValue ??
+		askInspect?.workspaceValue ??
+		askInspect?.globalValue;
+	if (askExplicit !== undefined) {
+		return askExplicit;
+	}
+	const legInspect = legacyCfg.inspect<T>(key);
+	const legExplicit =
+		legInspect?.workspaceFolderValue ??
+		legInspect?.workspaceValue ??
+		legInspect?.globalValue;
+	if (legExplicit !== undefined) {
+		return legExplicit;
+	}
+	return askCfg.get<T>(key, fallback);
+}
+
 export function readConfig(): ExtensionConfig {
-	const cfg = vscode.workspace.getConfiguration(CONFIG_SECTION);
+	const askCfg = vscode.workspace.getConfiguration(CONFIG_SECTION);
+	const legacyCfg = vscode.workspace.getConfiguration(LEGACY_CONFIG_SECTION);
 	const workspaceFolder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
 	const base = loadCoreConfig(workspaceFolder);
+	const get = <T>(key: string, fallback: T) => readSettingWithLegacyFallback(askCfg, legacyCfg, key, fallback);
 
 	return {
 		...base,
-		mode: cfg.get<StatusBarMode>('statusBar', base.mode),
-		colorSource: cfg.get<ColorSource>('statusBarColorFrom', base.colorSource),
-		aggregate: cfg.get<AggregateMode>('statusBarAggregate', base.aggregate),
-		warningThreshold: cfg.get<number>('warningThreshold', base.warningThreshold),
-		errorThreshold: cfg.get<number>('errorThreshold', base.errorThreshold),
-		clockFormat: cfg.get<'auto' | '12h' | '24h'>('clockFormat', base.clockFormat),
-		codexPath: cfg.get<string>('codexPath', '') || base.codexPath,
-		routaticDbPath: cfg.get<string>('routaticDbPath', '') || base.routaticDbPath,
-		copilotToken: cfg.get<string>('copilotToken', '') || base.copilotToken,
+		mode: get<StatusBarMode>('statusBar', base.mode),
+		colorSource: get<ColorSource>('statusBarColorFrom', base.colorSource),
+		aggregate: get<AggregateMode>('statusBarAggregate', base.aggregate),
+		warningThreshold: get<number>('warningThreshold', base.warningThreshold),
+		errorThreshold: get<number>('errorThreshold', base.errorThreshold),
+		clockFormat: get<'auto' | '12h' | '24h'>('clockFormat', base.clockFormat),
+		codexPath: get<string>('codexPath', '') || base.codexPath,
+		antigravityPath: get<string>('antigravityPath', '') || base.antigravityPath,
+		routaticDbPath: get<string>('routaticDbPath', '') || base.routaticDbPath,
+		copilotToken: get<string>('copilotToken', '') || base.copilotToken,
 		directApiKeys: {
-			deepseek: cfg.get<string>('directApis.deepseekKey', '') || base.directApiKeys.deepseek,
-			kimi: cfg.get<string>('directApis.kimiKey', '') || base.directApiKeys.kimi,
-			minimax: cfg.get<string>('directApis.minimaxKey', '') || base.directApiKeys.minimax,
-			glm: cfg.get<string>('directApis.glmKey', '') || base.directApiKeys.glm,
-			qwen: cfg.get<string>('directApis.qwenKey', '') || base.directApiKeys.qwen,
+			deepseek: get<string>('directApis.deepseekKey', '') || base.directApiKeys.deepseek,
+			kimi: get<string>('directApis.kimiKey', '') || base.directApiKeys.kimi,
+			minimax: get<string>('directApis.minimaxKey', '') || base.directApiKeys.minimax,
+			glm: get<string>('directApis.glmKey', '') || base.directApiKeys.glm,
+			qwen: get<string>('directApis.qwenKey', '') || base.directApiKeys.qwen,
 		},
-		directApiBudgetUsd: cfg.get<number>('directApis.budgetUsd', base.directApiBudgetUsd),
+		directApiBudgetUsd: get<number>('directApis.budgetUsd', base.directApiBudgetUsd),
 		routaticLimits: {
-			fiveHour: cfg.get<number>('routaticLimits.fiveHour', DEFAULT_CORE_CONFIG.routaticLimits.fiveHour),
-			weekly: cfg.get<number>('routaticLimits.weekly', DEFAULT_CORE_CONFIG.routaticLimits.weekly),
-			monthly: cfg.get<number>('routaticLimits.monthly', DEFAULT_CORE_CONFIG.routaticLimits.monthly),
+			fiveHour: get<number>('routaticLimits.fiveHour', DEFAULT_CORE_CONFIG.routaticLimits.fiveHour),
+			weekly: get<number>('routaticLimits.weekly', DEFAULT_CORE_CONFIG.routaticLimits.weekly),
+			monthly: get<number>('routaticLimits.monthly', DEFAULT_CORE_CONFIG.routaticLimits.monthly),
 		},
 		enabled: {
-			claude: cfg.get<boolean>('providers.claude.enabled', true),
-			codex: cfg.get<boolean>('providers.codex.enabled', true),
-			routatic: cfg.get<boolean>('providers.routatic.enabled', true),
-			copilot: cfg.get<boolean>('providers.copilot.enabled', true),
-			direct: cfg.get<boolean>('providers.direct.enabled', true),
+			claude: get<boolean>('providers.claude.enabled', true),
+			codex: get<boolean>('providers.codex.enabled', true),
+			antigravity: get<boolean>('providers.antigravity.enabled', true),
+			routatic: get<boolean>('providers.routatic.enabled', true),
+			copilot: get<boolean>('providers.copilot.enabled', true),
+			direct: get<boolean>('providers.direct.enabled', true),
 		},
-		daemonEnabled: cfg.get<boolean>('daemon.enabled', base.daemonEnabled),
-		daemonHost: cfg.get<string>('daemon.host', base.daemonHost) || base.daemonHost,
-		daemonPort: cfg.get<number>('daemon.port', base.daemonPort),
-		daemonToken: cfg.get<string>('daemon.token', '') || base.daemonToken,
-		desktopNotifications: cfg.get<boolean>('notifications.desktop', base.desktopNotifications),
-		minimumNotificationSeverity: cfg.get<'info' | 'warning' | 'error' | 'critical'>(
+		daemonEnabled: get<boolean>('daemon.enabled', base.daemonEnabled),
+		daemonHost: get<string>('daemon.host', base.daemonHost) || base.daemonHost,
+		daemonPort: get<number>('daemon.port', base.daemonPort),
+		daemonToken: get<string>('daemon.token', '') || base.daemonToken,
+		notificationProfile: get<NotificationProfileMode>('notifications.profile', base.notificationProfile),
+		desktopNotifications: get<boolean>('notifications.desktop', base.desktopNotifications),
+		minimumNotificationSeverity: get<'info' | 'warning' | 'error' | 'critical'>(
 			'notifications.minimumSeverity',
 			base.minimumNotificationSeverity,
 		),
-		notificationCooldownMinutes: cfg.get<number>(
+		notificationCooldownMinutes: get<number>(
 			'notifications.cooldownMinutes',
 			base.notificationCooldownMinutes,
 		),
 		quietHoursStart: (() => {
-			const v = cfg.get<number>('notifications.quietHoursStart', -1);
+			const v = get<number>('notifications.quietHoursStart', -1);
 			return v >= 0 && v <= 23 ? v : base.quietHoursStart;
 		})(),
 		quietHoursEnd: (() => {
-			const v = cfg.get<number>('notifications.quietHoursEnd', -1);
+			const v = get<number>('notifications.quietHoursEnd', -1);
 			return v >= 0 && v <= 23 ? v : base.quietHoursEnd;
 		})(),
-		ntfyUrl: cfg.get<string>('notifications.ntfyUrl', '') || base.ntfyUrl,
-		ntfyTopic: cfg.get<string>('notifications.ntfyTopic', '') || base.ntfyTopic,
-		ollamaUrl: cfg.get<string>('localLlm.ollamaUrl', base.ollamaUrl) || base.ollamaUrl,
-		ollamaModel: cfg.get<string>('localLlm.model', base.ollamaModel) || base.ollamaModel,
-		kanbanFilePath: cfg.get<string>('kanban.filePath', '') || base.kanbanFilePath,
-		githubRepo: cfg.get<string>('kanban.githubRepo', '') || base.githubRepo,
-		linearApiKey: cfg.get<string>('kanban.linearApiKey', '') || base.linearApiKey,
-		notionApiKey: cfg.get<string>('kanban.notionApiKey', '') || base.notionApiKey,
-		notionDatabaseId: cfg.get<string>('kanban.notionDatabaseId', '') || base.notionDatabaseId,
+		ntfyUrl: get<string>('notifications.ntfyUrl', '') || base.ntfyUrl,
+		ntfyTopic: get<string>('notifications.ntfyTopic', '') || base.ntfyTopic,
+		ollamaUrl: get<string>('localLlm.ollamaUrl', base.ollamaUrl) || base.ollamaUrl,
+		ollamaModel: get<string>('localLlm.model', base.ollamaModel) || base.ollamaModel,
+		kanbanFilePath: get<string>('kanban.filePath', '') || base.kanbanFilePath,
+		githubRepo: get<string>('kanban.githubRepo', '') || base.githubRepo,
+		linearApiKey: get<string>('kanban.linearApiKey', '') || base.linearApiKey,
+		notionApiKey: get<string>('kanban.notionApiKey', '') || base.notionApiKey,
+		notionDatabaseId: get<string>('kanban.notionDatabaseId', '') || base.notionDatabaseId,
 	};
 }
 

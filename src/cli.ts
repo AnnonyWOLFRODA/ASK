@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import * as fs from 'fs';
 import * as readline from 'readline';
-import { loadCoreConfig } from './core/config';
+import { loadCoreConfig, migrateLegacyHomeDir } from './core/config';
 import { CocrutvCore, CocrutvDaemonServer } from './core/daemon';
 import {
 	applyIntegration,
@@ -31,6 +31,8 @@ import {
 	savePolicyConfig,
 	validatePolicyConfig,
 	type ModelAssignment,
+	type NotificationProfile,
+	type RequestRecipient,
 } from './core/policyConfig';
 import type { KanbanStatus } from './kanban/types';
 import { selectWindow } from './providers/types';
@@ -148,11 +150,13 @@ async function promptConfirm(question: string): Promise<boolean> {
 }
 
 function printHelp(): void {
-	console.log(`ASK (Agent Supervision Kernel / COCRUTV) — Unified Multi-Agent Orchestration & Supervision CLI
+	console.log(`ASK — Agent Supervision Kernel (Unified Multi-Agent Orchestration & Supervision CLI)
 
 Usage:
   ask status [--json] [--no-scan]             Show quotas, missions, agents, locks, peers & Kanban
   ask mission list                            List orchestrated missions & lifecycle stages
+  ask mission plan --objective <...> [--mode llm_assisted|deterministic_workflow] [--start]
+                                              Plan a multi-agent DAG using the configured orchestrator model
   ask mission create <objective...> [--title <t>] [--start] [--spec <file.json>]
                                               Create a persistent multi-agent mission (and optionally run)
   ask mission status <missionId>              Inspect mission DAG, stages, attempts, logs & artifacts
@@ -160,9 +164,14 @@ Usage:
   ask mission pause|cancel|consolidate <id>   Pause, cancel, or consolidate mission branches
   ask mission reassign <missionId> <taskId> --provider <p> --engine <e> [--model <m>] [--effort <lvl>]
                                               Reassign a task to another provider/engine/model
-  ask approval list [--status pending]        List human arbitration & sensitive-action approvals
+  ask approval list [--status pending]        List hierarchical authorization & human arbitration gates
   ask approval approve|reject <id> [--note <n>] [--auto-resume]
-                                              Decide a pending approval gate
+                                              Decide a pending human approval gate
+  ask decisions [list] [--mission <id>] [--recipient human|orchestrator|agent]
+                                              Inspect persistent internal & human authorization decision audit log
+  ask notifications [profile <autonomous|balanced|debug>] [--scope global|project]
+                                              Show or set the hierarchical notification profile
+  ask migrate [--dry-run] [--json]            Safely migrate legacy installation data into ~/.ask (idempotent)
   ask peers list [--topic <q>]                List registered agent peers with Git worktree metadata
   ask peers register --identity <id> --alias <name> [--provider <p>] [--engine <e>] [--role <r>]
   ask peers send --from <id> --to <peer> --subject <s> --body <b>
@@ -181,7 +190,7 @@ Usage:
   ask integrate [--scope workspace|global] [--dry-run | --apply --yes | --rollback [id]]
   ask doctor [--json]                         Run full workstation, provider & installation diagnostics
   ask daemon [start [--background] | stop | status] [--port 4848] [--host 127.0.0.1]
-  ask mcp                                     Start ASK / COCRUTV MCP Server over stdio
+  ask mcp                                     Start ASK MCP Server over stdio
   ask watch                                   Live terminal status monitor
 
 Options:
@@ -193,7 +202,7 @@ Options:
 
 function renderStatusText(core: CocrutvCore): void {
 	const full = core.getFullStatus();
-	console.log(`=== COCRUTV Control Center (v${full.version}) ===`);
+	console.log(`=== ASK Control Center (v${full.version}) ===`);
 	console.log(`Workspace: ${full.workspaceRoot}`);
 	if (full.aggregate.percent !== null) {
 		console.log(
@@ -358,23 +367,23 @@ export async function runCli(argv: string[], opts: { stdinText?: string } = {}):
 						PreToolUse: [
 							{
 								matcher: 'Write|Edit|MultiEdit|NotebookEdit',
-								hooks: [{ type: 'command', command: 'cocrutv hooks pre-tool' }],
+								hooks: [{ type: 'command', command: 'ask hooks pre-tool' }],
 							},
 						],
 						PostToolUse: [
 							{
 								matcher: 'Write|Edit|MultiEdit|NotebookEdit',
-								hooks: [{ type: 'command', command: 'cocrutv hooks post-tool' }],
+								hooks: [{ type: 'command', command: 'ask hooks post-tool' }],
 							},
 						],
 						Stop: [
 							{
-								hooks: [{ type: 'command', command: 'cocrutv hooks stop' }],
+								hooks: [{ type: 'command', command: 'ask hooks stop' }],
 							},
 						],
 						Notification: [
 							{
-								hooks: [{ type: 'command', command: 'cocrutv hooks notification' }],
+								hooks: [{ type: 'command', command: 'ask hooks notification' }],
 							},
 						],
 					},
@@ -413,7 +422,7 @@ export async function runCli(argv: string[], opts: { stdinText?: string } = {}):
 					for (const targetPath of targetPaths) {
 						const check = core.locks.checkWriteAccess(targetPath, agentId, undefined, workspace);
 						if (!check.allowed) {
-							console.error(`BLOCKED by COCRUTV Lock Engine: ${check.reason}`);
+							console.error(`BLOCKED by ASK Lock Engine: ${check.reason}`);
 							return 2;
 						}
 					}
@@ -433,7 +442,7 @@ export async function runCli(argv: string[], opts: { stdinText?: string } = {}):
 									core.locks.releaseLock(prev.lock.path, agentId, prev.lock.fencingToken, workspace);
 								}
 							}
-							console.error(`BLOCKED by COCRUTV Lock Engine: ${acq.message}`);
+							console.error(`BLOCKED by ASK Lock Engine: ${acq.message}`);
 							return 2;
 						}
 						acquiredResults.push(acq);
@@ -611,7 +620,7 @@ export async function runCli(argv: string[], opts: { stdinText?: string } = {}):
 				const taskId = positional[2];
 				const status = positional[3] as KanbanStatus;
 				if (!taskId || !status) {
-					console.error('Usage: cocrutv kanban move <taskId> <todo|in_progress|in_review|done>');
+					console.error('Usage: ask kanban move <taskId> <todo|in_progress|in_review|done>');
 					return 1;
 				}
 				const task = await core.kanban.updateTaskStatus(taskId, status);
@@ -622,7 +631,7 @@ export async function runCli(argv: string[], opts: { stdinText?: string } = {}):
 				const taskId = positional[2];
 				const agentId = positional[3];
 				if (!taskId || !agentId) {
-					console.error('Usage: cocrutv kanban assign <taskId> <agentId>');
+					console.error('Usage: ask kanban assign <taskId> <agentId>');
 					return 1;
 				}
 				const task = await core.kanban.assignTask(taskId, agentId);
@@ -700,7 +709,7 @@ export async function runCli(argv: string[], opts: { stdinText?: string } = {}):
 				if (asJson) {
 					console.log(JSON.stringify(plan, null, 2));
 				} else {
-					console.log(`COCRUTV Integration Dry-Run Preview (scope: ${scope})`);
+					console.log(`ASK Integration Dry-Run Preview (scope: ${scope})`);
 					console.log(`Workspace: ${plan.workspaceRoot}`);
 					console.log(`CLI hook:  ${plan.cliScriptPath}`);
 					console.log(`MCP entry: ${plan.mcpScriptPath}`);
@@ -713,8 +722,8 @@ export async function runCli(argv: string[], opts: { stdinText?: string } = {}):
 					console.log(`Dry-run only: no files were modified.`);
 					console.log(
 						scope === 'global'
-							? `To apply to global configs (with automatic backup): cocrutv integrate --scope global --apply --yes`
-							: `To apply to this workspace (with automatic backup): cocrutv integrate --scope workspace --apply`,
+							? `To apply to global configs (with automatic backup): ask integrate --scope global --apply --yes`
+							: `To apply to this workspace (with automatic backup): ask integrate --scope workspace --apply`,
 					);
 				}
 				return 0;
@@ -722,7 +731,7 @@ export async function runCli(argv: string[], opts: { stdinText?: string } = {}):
 
 			if (scope === 'global' && !flags.yes) {
 				const confirmed = await promptConfirm(
-					'Apply non-destructive COCRUTV hooks & MCP integration to global ~/.claude and ~/.codex files (backups will be created)? [y/N] ',
+					'Apply non-destructive ASK hooks & MCP integration to global ~/.claude and ~/.codex files (backups will be created)? [y/N] ',
 				);
 				if (!confirmed) {
 					console.error(
@@ -736,15 +745,15 @@ export async function runCli(argv: string[], opts: { stdinText?: string } = {}):
 			if (asJson) {
 				console.log(JSON.stringify(result, null, 2));
 			} else if (!result.backupId) {
-				console.log('COCRUTV integration is already up-to-date; no files changed.');
+				console.log('ASK integration is already up-to-date; no files changed.');
 			} else {
-				console.log(`Applied COCRUTV integration (scope: ${scope}).`);
+				console.log(`Applied ASK integration (scope: ${scope}).`);
 				console.log(`Backup ID:  ${result.backupId}`);
 				console.log(`Backup dir: ${result.backupDir}`);
 				for (const p of result.appliedFiles) {
 					console.log(`  Updated: ${p}`);
 				}
-				console.log(`Rollback command: cocrutv integrate --rollback ${result.backupId}`);
+				console.log(`Rollback command: ask integrate --rollback ${result.backupId}`);
 			}
 			return 0;
 		}
@@ -756,8 +765,8 @@ export async function runCli(argv: string[], opts: { stdinText?: string } = {}):
 			if (asJson) {
 				console.log(JSON.stringify(report, null, 2));
 			} else {
-				console.log(`=== COCRUTV Workstation Diagnostics (v${report.cocrutvVersion}) ===`);
-				console.log(`Node: ${report.nodeVersion} | Home: ${report.cocrutvHome}`);
+				console.log(`=== ASK Workstation Diagnostics (v${report.askVersion}) ===`);
+				console.log(`Node: ${report.nodeVersion} | Home: ${report.askHome}`);
 				console.log(`Workspace: ${report.workspaceRoot}`);
 				console.log('');
 				for (const c of report.checks) {
@@ -784,8 +793,8 @@ export async function runCli(argv: string[], opts: { stdinText?: string } = {}):
 					asJson
 						? JSON.stringify(st, null, 2)
 						: st.healthy
-							? `COCRUTV Daemon RUNNING at ${st.url}${st.pid ? ` (PID ${st.pid})` : ''}`
-							: `COCRUTV Daemon STOPPED (${host}:${port} not reachable)`,
+							? `ASK Daemon RUNNING at ${st.url}${st.pid ? ` (PID ${st.pid})` : ''}`
+							: `ASK Daemon STOPPED (${host}:${port} not reachable)`,
 				);
 				return st.healthy ? 0 : 1;
 			}
@@ -802,7 +811,7 @@ export async function runCli(argv: string[], opts: { stdinText?: string } = {}):
 					asJson
 						? JSON.stringify(st, null, 2)
 						: st.healthy
-							? `COCRUTV Daemon started in background at ${st.url} (PID ${st.pid}, log: ${st.logPath})`
+							? `ASK Daemon started in background at ${st.url} (PID ${st.pid}, log: ${st.logPath})`
 							: `Spawned daemon PID ${st.pid}, still starting (check log: ${st.logPath})`,
 				);
 				return st.running ? 0 : 1;
@@ -810,7 +819,7 @@ export async function runCli(argv: string[], opts: { stdinText?: string } = {}):
 
 			const daemon = new CocrutvDaemonServer(core, { host, port, token: cfg.daemonToken });
 			const boundPort = await daemon.start();
-			console.log(`COCRUTV Core Daemon listening on http://${host}:${boundPort}`);
+			console.log(`ASK Control Plane Daemon listening on http://${host}:${boundPort}`);
 			const effectiveToken = daemon.getAuthToken();
 			if (effectiveToken && !cfg.daemonToken) {
 				console.log(`Generated Bearer token for non-loopback listener: ${effectiveToken}`);
@@ -1023,7 +1032,7 @@ export async function runCli(argv: string[], opts: { stdinText?: string } = {}):
 					console.log('No approval requests.');
 				} else {
 					for (const a of approvals) {
-						console.log(`${a.id} [${a.status}] (${a.kind}) mission=${a.missionId} task=${a.taskId ?? '-'} — ${a.prompt}`);
+						console.log(`${a.id} [${a.status}] (${a.kind} | auth=${a.decidingAuthority} -> ${a.requestRecipient}) mission=${a.missionId} task=${a.taskId ?? '-'} — ${a.prompt}`);
 					}
 				}
 				return 0;
@@ -1039,10 +1048,83 @@ export async function runCli(argv: string[], opts: { stdinText?: string } = {}):
 					sub === 'approve' ? 'approved' : 'rejected',
 					typeof flags.note === 'string' ? flags.note : undefined,
 					Boolean(flags['auto-resume']),
+					{ authority: 'human', actorId: 'cli-human' },
 				);
 				console.log(asJson ? JSON.stringify(res, null, 2) : `Approval ${id}: ${res.approval.status}`);
 				return 0;
 			}
+		}
+
+		if (cmd === 'decisions') {
+			const missionId = typeof flags.mission === 'string' ? flags.mission : undefined;
+			const recipient = typeof flags.recipient === 'string' ? (flags.recipient as RequestRecipient) : undefined;
+			const limit = flags.limit ? Number(flags.limit) : 100;
+			const decisions = core.orchestrator.listDecisionAudits({ missionId, recipient, limit });
+			if (asJson) {
+				console.log(JSON.stringify(decisions, null, 2));
+			} else if (decisions.length === 0) {
+				console.log('No authorization decisions recorded.');
+			} else {
+				for (const d of decisions) {
+					const userFlag = d.notifiedHuman ? 'USER-NOTIFIED' : 'INTERNAL-SILENT';
+					console.log(
+						`${d.id} [${d.outcome}] (${userFlag}) action=${d.action} auth=${d.decidingAuthority} recipient=${d.requestRecipient} mission=${d.missionId ?? '-'} — ${d.reason}`,
+					);
+				}
+			}
+			return 0;
+		}
+
+		if (cmd === 'notifications') {
+			const wsRoot = core.getConfig().workspaceRoot;
+			const sub = positional[1] || 'show';
+			if (sub === 'profile' && positional[2]) {
+				const profile = positional[2].toLowerCase() as NotificationProfile;
+				if (profile !== 'autonomous' && profile !== 'balanced' && profile !== 'debug') {
+					console.error(`Invalid notification profile '${positional[2]}'. Use autonomous, balanced, or debug.`);
+					return 1;
+				}
+				const scope = flags.scope === 'project' ? 'project' : 'global';
+				const target = scope === 'project' ? projectPolicyConfigPath(wsRoot) : globalPolicyConfigPath();
+				const existing = loadEffectivePolicy({ workspaceRoot: wsRoot });
+				const saved = savePolicyConfig(target, {
+					notifications: {
+						...existing.notifications,
+						profile,
+					},
+				});
+				console.log(
+					asJson
+						? JSON.stringify({ scope, path: target, profile, notifications: saved.notifications }, null, 2)
+						: `Set ASK notification profile to '${profile}' (${scope}: ${target})`,
+				);
+				return 0;
+			}
+			const effective = loadEffectivePolicy({ workspaceRoot: wsRoot });
+			console.log(
+				asJson
+					? JSON.stringify(effective.notifications, null, 2)
+					: `Notification profile: ${effective.notifications.profile} (suppressInternalAgentRequests=${effective.notifications.suppressInternalAgentRequests})`,
+			);
+			return 0;
+		}
+
+		if (cmd === 'migrate') {
+			const res = migrateLegacyHomeDir({ dryRun: Boolean(flags['dry-run']) });
+			if (asJson) {
+				console.log(JSON.stringify(res, null, 2));
+			} else {
+				console.log(`ASK Home Migration (${res.status})`);
+				console.log(`  Source: ${res.sourceDir}`);
+				console.log(`  Target: ${res.targetDir}`);
+				if (res.copiedFiles.length > 0) {
+					console.log(`  Copied: ${res.copiedFiles.join(', ')}`);
+				}
+				if (res.skippedFiles.length > 0) {
+					console.log(`  Skipped: ${res.skippedFiles.join(', ')}`);
+				}
+			}
+			return 0;
 		}
 
 		if (cmd === 'peers') {

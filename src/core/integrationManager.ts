@@ -4,6 +4,8 @@ import * as os from 'os';
 import * as path from 'path';
 import { execFile, spawn } from 'child_process';
 import { resolveCodexBinary } from '../providers/codex';
+import { resolveAntigravityBinary } from '../providers/antigravity';
+import { askHomeDir } from './config';
 import type { CocrutvCore } from './daemon';
 import { checkInstallationCompatibility, getStableBinDir } from './kitManager';
 
@@ -96,7 +98,11 @@ export interface DoctorCheckItem {
 export interface DoctorReport {
 	timestamp: number;
 	nodeVersion: string;
+	askVersion: string;
+	askHome: string;
+	/** @deprecated Legacy alias of `askVersion`. */
 	cocrutvVersion: string;
+	/** @deprecated Legacy alias of `askHome`. */
 	cocrutvHome: string;
 	workspaceRoot: string;
 	daemon: DaemonProcessStatus;
@@ -105,18 +111,27 @@ export interface DoctorReport {
 	checks: DoctorCheckItem[];
 }
 
-export const COCRUTV_HOOK_MATCHER =
+export const ASK_HOOK_MATCHER =
 	'Write|Edit|MultiEdit|NotebookEdit|apply_patch|patch|write_file|edit_file|create_file';
+/** @deprecated Legacy alias of `ASK_HOOK_MATCHER`. */
+export const COCRUTV_HOOK_MATCHER = ASK_HOOK_MATCHER;
 
-const TOML_BEGIN_MARKER = '# BEGIN COCRUTV MCP';
-const TOML_END_MARKER = '# END COCRUTV MCP';
+const TOML_BEGIN_MARKER = '# BEGIN ASK MCP';
+const TOML_END_MARKER = '# END ASK MCP';
+const LEGACY_TOML_BEGIN_MARKER = '# BEGIN COCRUTV MCP';
+const LEGACY_TOML_END_MARKER = '# END COCRUTV MCP';
 
+export function getAskHomeDir(): string {
+	return askHomeDir();
+}
+
+/** @deprecated Use `getAskHomeDir()` / `askHomeDir()`. */
 export function getCocrutvHomeDir(): string {
-	return process.env.COCRUTV_HOME?.trim() || path.join(os.homedir(), '.cocrutv');
+	return askHomeDir();
 }
 
 export function getDefaultBackupRoot(): string {
-	return path.join(getCocrutvHomeDir(), 'backups');
+	return path.join(askHomeDir(), 'backups');
 }
 
 function toForwardSlashes(p: string): string {
@@ -285,7 +300,7 @@ function isCocrutvHookEntry(entry: unknown, hookSubcommand: CocrutvHookSubcomman
 			return false;
 		}
 		const cmd = String((h as Record<string, unknown>).command || '').toLowerCase();
-		return cmd.includes('hooks') && cmd.includes(hookSubcommand) && (cmd.includes('cocrutv') || cmd.includes('cli.js'));
+		return cmd.includes('hooks') && cmd.includes(hookSubcommand) && (cmd.includes('ask') || cmd.includes('cocrutv') || cmd.includes('cli.js'));
 	});
 }
 
@@ -361,7 +376,11 @@ function mergeMcpJson(
 			? { ...(existingObj.mcpServers as Record<string, unknown>) }
 			: {};
 
-	existingServers.cocrutv = {
+	// Upgrade legacy `cocrutv` entry cleanly to canonical `ask`
+	if ('cocrutv' in existingServers) {
+		delete existingServers.cocrutv;
+	}
+	existingServers.ask = {
 		command: 'node',
 		args: [toForwardSlashes(mcpScriptPath)],
 	};
@@ -375,7 +394,7 @@ function mergeMcpJson(
 function mergeCodexToml(existingRaw: string, mcpScriptPath: string): string {
 	const tomlBlock = [
 		TOML_BEGIN_MARKER,
-		'[mcp_servers.cocrutv]',
+		'[mcp_servers.ask]',
 		'command = "node"',
 		`args = ["${toForwardSlashes(mcpScriptPath)}"]`,
 		'startup_timeout_sec = 15',
@@ -390,10 +409,23 @@ function mergeCodexToml(existingRaw: string, mcpScriptPath: string): string {
 		return existingRaw.replace(fencedPattern, `${tomlBlock}\n`);
 	}
 
-	// Also handle a user-added [mcp_servers.cocrutv] block outside fenced markers
-	const bareTablePattern = /^\[mcp_servers\.cocrutv\][\r\n]+(?:(?!^\[)[^\r\n]*[\r\n]*)*/m;
-	if (bareTablePattern.test(existingRaw)) {
-		return existingRaw.replace(bareTablePattern, `${tomlBlock}\n`);
+	// Seamlessly upgrade legacy COCRUTV fenced or bare MCP blocks
+	const legacyFencedPattern = new RegExp(
+		`${LEGACY_TOML_BEGIN_MARKER}[\\s\\S]*?${LEGACY_TOML_END_MARKER}\\r?\\n?`,
+		'm',
+	);
+	if (legacyFencedPattern.test(existingRaw)) {
+		return existingRaw.replace(legacyFencedPattern, `${tomlBlock}\n`);
+	}
+
+	const bareAskPattern = /^\[mcp_servers\.ask\][\r\n]+(?:(?!^\[)[^\r\n]*[\r\n]*)*/m;
+	if (bareAskPattern.test(existingRaw)) {
+		return existingRaw.replace(bareAskPattern, `${tomlBlock}\n`);
+	}
+
+	const bareLegacyPattern = /^\[mcp_servers\.cocrutv\][\r\n]+(?:(?!^\[)[^\r\n]*[\r\n]*)*/m;
+	if (bareLegacyPattern.test(existingRaw)) {
+		return existingRaw.replace(bareLegacyPattern, `${tomlBlock}\n`);
 	}
 
 	if (!existingRaw.trim()) {
@@ -775,10 +807,10 @@ export async function startBackgroundDaemon(options: {
 	let runtimeExec = process.execPath;
 	const childEnv: NodeJS.ProcessEnv = { ...process.env };
 	if (options.homeDir) {
-		childEnv.COCRUTV_HOME = options.homeDir;
+		childEnv.ASK_HOME = options.homeDir;
 	}
 	if (options.token) {
-		childEnv.COCRUTV_DAEMON_TOKEN = options.token;
+		childEnv.ASK_DAEMON_TOKEN = options.token;
 	}
 	if (isElectron) {
 		const nodeProbe = await checkCliCommand('node', ['--version']);
@@ -803,7 +835,7 @@ export async function startBackgroundDaemon(options: {
 	fs.closeSync(outFd);
 
 	if (!child.pid) {
-		throw new Error('Failed to spawn COCRUTV background daemon process.');
+		throw new Error('Failed to spawn ASK background daemon process.');
 	}
 
 	const info: DaemonRuntimeInfo = {
@@ -880,7 +912,7 @@ export async function stopBackgroundDaemon(
 		stopped: true,
 		pid: meta.pid,
 		message: alive
-			? `Stopped COCRUTV daemon (PID ${meta.pid}).`
+			? `Stopped ASK daemon (PID ${meta.pid}).`
 			: `Cleaned up stale daemon state (PID ${meta.pid} already exited).`,
 	};
 }
@@ -937,7 +969,7 @@ export async function runDoctor(
 	const cfg = core.getConfig();
 	const workspaceRoot = path.resolve(options.workspaceRoot || cfg.workspaceRoot || process.cwd());
 	const backupRoot = options.backupRoot || getDefaultBackupRoot();
-	const cocrutvHome = getCocrutvHomeDir();
+	const askHome = getAskHomeDir();
 	const checks: DoctorCheckItem[] = [];
 
 	// 1. SQLite StateStore
@@ -950,14 +982,14 @@ export async function runDoctor(
 	});
 
 	// 2. Daemon Status
-	const daemon = await getDaemonProcessStatus(cfg.daemonHost, cfg.daemonPort, cocrutvHome);
+	const daemon = await getDaemonProcessStatus(cfg.daemonHost, cfg.daemonPort, askHome);
 	checks.push({
 		id: 'daemon',
-		label: 'COCRUTV Background Daemon',
+		label: 'ASK Background Daemon',
 		status: daemon.healthy ? 'pass' : 'warn',
 		detail: daemon.healthy
 			? `Healthy at ${daemon.url}${daemon.pid ? ` (PID ${daemon.pid})` : ''}`
-			: `Not reachable on ${cfg.daemonHost}:${cfg.daemonPort} (start with: cocrutv daemon start --background)`,
+			: `Not reachable on ${cfg.daemonHost}:${cfg.daemonPort} (start with: ask daemon start --background)`,
 	});
 
 	// 3. Security Configuration
@@ -1007,12 +1039,25 @@ export async function runDoctor(
 			: `CLI check failed: ${codexCli.output}`,
 	});
 
+	// 5a. Antigravity CLI (`agy`)
+	const resolvedAgy = resolveAntigravityBinary(cfg.antigravityPath);
+	const agyCli = resolvedAgy ? await checkCliCommand(resolvedAgy, ['--version']) : { ok: false, output: 'not installed' };
+	const agyToken = fs.existsSync(path.join(os.homedir(), '.gemini', 'antigravity-cli', 'antigravity-oauth-token'));
+	checks.push({
+		id: 'antigravity-cli',
+		label: 'Antigravity CLI (agy)',
+		status: agyCli.ok ? 'pass' : 'info',
+		detail: agyCli.ok
+			? `${agyCli.output}${resolvedAgy ? ` (${resolvedAgy})` : ''}; OAuth token ${agyToken ? 'present' : 'not detected'}`
+			: `Not detected on this OS (optional; install via official antigravity.google/cli installer)`,
+	});
+
 	// 5b. ASK Unified Installation & Environment Compatibility
 	const compat = checkInstallationCompatibility({
 		currentVersion: core.version,
-		homeDir: cocrutvHome,
+		homeDir: askHome,
 	});
-	const stableLauncher = path.join(getStableBinDir(cocrutvHome), 'ask.cjs');
+	const stableLauncher = path.join(getStableBinDir(askHome), 'ask.cjs');
 	checks.push({
 		id: 'install-compat',
 		label: 'ASK Unified Installation & Compatibility',
@@ -1033,7 +1078,7 @@ export async function runDoctor(
 		id: 'integration-workspace',
 		label: `Workspace Integration (${workspaceRoot})`,
 		status: wsConfiguredCount === wsPlan.files.length ? 'pass' : wsConfiguredCount > 0 ? 'warn' : 'info',
-		detail: `${wsConfiguredCount}/${wsPlan.files.length} target config(s) integrated (preview with: cocrutv integrate --scope workspace --dry-run)`,
+		detail: `${wsConfiguredCount}/${wsPlan.files.length} target config(s) integrated (preview with: ask integrate --scope workspace --dry-run)`,
 	});
 
 	const globalPlan = planIntegration({ scope: 'global', workspaceRoot });
@@ -1042,7 +1087,7 @@ export async function runDoctor(
 		id: 'integration-global',
 		label: 'Global Claude/Codex Integration',
 		status: globalConfiguredCount === globalPlan.files.length ? 'pass' : 'info',
-		detail: `${globalConfiguredCount}/${globalPlan.files.length} global config(s) include COCRUTV (preview with: cocrutv integrate --scope global --dry-run)`,
+		detail: `${globalConfiguredCount}/${globalPlan.files.length} global config(s) include ASK (preview with: ask integrate --scope global --dry-run)`,
 	});
 
 	// 7. LAN / Tailscale interfaces for Android phone setup
@@ -1067,8 +1112,10 @@ export async function runDoctor(
 	return {
 		timestamp: Date.now(),
 		nodeVersion: process.version,
+		askVersion: core.version,
+		askHome,
 		cocrutvVersion: core.version,
-		cocrutvHome,
+		cocrutvHome: askHome,
 		workspaceRoot,
 		daemon,
 		lanAddresses,

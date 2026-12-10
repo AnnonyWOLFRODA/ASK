@@ -30,9 +30,9 @@ while [[ $# -gt 0 ]]; do
     -h|--help)
       cat <<'EOF'
 Usage: ./scripts/install-ask.sh [options]
-  --update             Update existing ASK installation (preserves user state)
-  --uninstall          Remove ASK launchers & manifest (preserves ~/.cocrutv data by default)
-  --purge-data         With --uninstall, also remove ~/.cocrutv state database
+  --update             Update existing ASK installation (preserves user state & migrates legacy data)
+  --uninstall          Remove ASK launchers & manifest (preserves ~/.ask data by default)
+  --purge-data         With --uninstall, also remove ~/.ask state database
   --skip-build         Skip npm run package step
   --install-vsix       Install packaged VS Code .vsix extension if `code` is on PATH
   --vsix <path>        Explicit path to .vsix file
@@ -67,12 +67,12 @@ fi
 echo "[ASK] POSIX Runtime (WSL=${IS_WSL}) | Node $(node -v) | Repo: ${REPO_ROOT}"
 if [[ "${IS_WSL}" -eq 1 && "${REPO_ROOT}" == /mnt/* ]]; then
   echo "[ASK] Note: Running inside WSL against a Windows-mounted repo (/mnt/...)."
-  echo "[ASK] WSL launchers and state live in Linux \$HOME/.cocrutv separately from Windows %USERPROFILE%\\.cocrutv."
+  echo "[ASK] WSL launchers and state live in Linux \$HOME/.ask separately from Windows %USERPROFILE%\\.ask."
 fi
 
 if [[ "${ACTION}" == "uninstall" ]]; then
   if [[ ! -f "${DIST_CLI}" ]]; then
-    echo "[ASK] dist/cli.js not found; remove ~/.cocrutv/bin manually if needed." >&2
+    echo "[ASK] dist/cli.js not found; remove ~/.ask/bin manually if needed." >&2
     exit 1
   fi
   if [[ "${PURGE_DATA}" -eq 1 ]]; then
@@ -107,7 +107,7 @@ fi
 echo "[ASK] Running unified '${ACTION}'..."
 node "${DIST_CLI}" "${ACTION}"
 
-BIN_DIR="${COCRUTV_HOME:-$HOME/.cocrutv}/bin"
+BIN_DIR="${ASK_HOME:-${COCRUTV_HOME:-$HOME/.ask}}/bin"
 if [[ ":${PATH}:" != *":${BIN_DIR}:"* ]]; then
   echo "[ASK] Tip: Add ${BIN_DIR} to your shell PATH:"
   echo "      export PATH=\"${BIN_DIR}:\$PATH\""
@@ -115,9 +115,13 @@ fi
 
 if [[ "${INSTALL_VSIX}" -eq 1 ]]; then
   if [[ -z "${VSIX_PATH}" ]]; then
-    VSIX_PATH="$(ls -t "${REPO_ROOT}"/claude-opencode-usage-tracker-*.vsix 2>/dev/null | head -n 1 || true)"
+    VSIX_PATH="$(ls -t "${REPO_ROOT}"/ask-agent-supervision-kernel-*.vsix 2>/dev/null | head -n 1 || true)"
   fi
   if [[ -n "${VSIX_PATH}" && -f "${VSIX_PATH}" ]] && command -v code >/dev/null 2>&1; then
+    if code --list-extensions 2>/dev/null | grep -qi '^ProjetResurgence\.claude-opencode-usage-tracker$'; then
+      echo "[ASK] Removing legacy VS Code extension ID (ProjetResurgence.claude-opencode-usage-tracker)..."
+      code --uninstall-extension ProjetResurgence.claude-opencode-usage-tracker >/dev/null 2>&1 || true
+    fi
     echo "[ASK] Installing VS Code extension from ${VSIX_PATH}..."
     code --install-extension "${VSIX_PATH}" --force
   else

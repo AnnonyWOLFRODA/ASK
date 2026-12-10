@@ -45,6 +45,24 @@ export interface StoredNotification {
 	payload?: Record<string, unknown>;
 }
 
+export interface DecisionAuditRecord {
+	id: string;
+	missionId?: string;
+	taskId?: string;
+	approvalId?: string;
+	action: string;
+	decidingAuthority: 'human' | 'orchestrator' | 'policy_engine';
+	requestRecipient: 'human' | 'orchestrator' | 'agent';
+	actorId: string;
+	outcome: 'requested' | 'approved' | 'rejected' | 'escalated' | 'denied_privilege_escalation' | 'expired';
+	escalationDepth: number;
+	parentApprovalId?: string;
+	delegatedScopeSummary?: string;
+	reason: string;
+	notifiedHuman: boolean;
+	createdAt: number;
+}
+
 export interface DirectUsageEntry {
 	id: string;
 	vendor: string;
@@ -98,6 +116,7 @@ interface JsonFallbackState {
 	missionApprovals: Record<string, { missionId: string; taskId?: string; status: string; json: string; createdAt: number; decidedAt?: number }>;
 	peerDirectory: Record<string, { alias?: string; json: string; updatedAt: number }>;
 	peerMessages: Array<{ id: string; fromId: string; toId: string; deliveryStage: string; json: string; createdAt: number }>;
+	decisionAudits: DecisionAuditRecord[];
 }
 
 function emptyJsonState(): JsonFallbackState {
@@ -114,6 +133,7 @@ function emptyJsonState(): JsonFallbackState {
 		missionApprovals: {},
 		peerDirectory: {},
 		peerMessages: [],
+		decisionAudits: [],
 	};
 }
 
@@ -251,6 +271,25 @@ export class StateStore {
 						json TEXT NOT NULL,
 						created_at INTEGER NOT NULL
 					);
+					CREATE TABLE IF NOT EXISTS decision_audit (
+						id TEXT PRIMARY KEY,
+						mission_id TEXT,
+						task_id TEXT,
+						approval_id TEXT,
+						action TEXT NOT NULL,
+						deciding_authority TEXT NOT NULL,
+						request_recipient TEXT NOT NULL,
+						actor_id TEXT NOT NULL,
+						outcome TEXT NOT NULL,
+						escalation_depth INTEGER NOT NULL DEFAULT 0,
+						parent_approval_id TEXT,
+						delegated_scope_summary TEXT,
+						reason TEXT NOT NULL,
+						notified_human INTEGER NOT NULL DEFAULT 0,
+						created_at INTEGER NOT NULL
+					);
+					CREATE INDEX IF NOT EXISTS idx_decision_audit_time
+						ON decision_audit(created_at DESC);
 					CREATE INDEX IF NOT EXISTS idx_peer_messages_to
 						ON peer_messages(to_id, created_at DESC);
 				`);
@@ -1208,6 +1247,91 @@ export class StateStore {
 			.sort((a, b) => b.createdAt - a.createdAt)
 			.slice(0, limit)
 			.map((m) => m.json);
+	}
+
+	/** Persists a full audit record of every internal/delegated/human authorization decision without emitting notifications. */
+	addDecisionAudit(record: DecisionAuditRecord): void {
+		if (this.db) {
+			this.db
+				.prepare(
+					`INSERT OR REPLACE INTO decision_audit(
+						id, mission_id, task_id, approval_id, action, deciding_authority,
+						request_recipient, actor_id, outcome, escalation_depth, parent_approval_id,
+						delegated_scope_summary, reason, notified_human, created_at
+					) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				)
+				.run(
+					record.id,
+					record.missionId ?? null,
+					record.taskId ?? null,
+					record.approvalId ?? null,
+					record.action,
+					record.decidingAuthority,
+					record.requestRecipient,
+					record.actorId,
+					record.outcome,
+					record.escalationDepth,
+					record.parentApprovalId ?? null,
+					record.delegatedScopeSummary ?? null,
+					record.reason,
+					record.notifiedHuman ? 1 : 0,
+					record.createdAt,
+				);
+			return;
+		}
+		if (this.jsonState) {
+			this.jsonState.decisionAudits = [
+				record,
+				...(this.jsonState.decisionAudits ?? []).filter((d) => d.id !== record.id),
+			].slice(0, 1000);
+			this.saveJsonFallback();
+		}
+	}
+
+	listDecisionAudits(filter: { missionId?: string; recipient?: string; limit?: number } = {}): DecisionAuditRecord[] {
+		const limit = filter.limit ?? 100;
+		if (this.db) {
+			const clauses: string[] = [];
+			const params: unknown[] = [];
+			if (filter.missionId) {
+				clauses.push('mission_id = ?');
+				params.push(filter.missionId);
+			}
+			if (filter.recipient) {
+				clauses.push('request_recipient = ?');
+				params.push(filter.recipient);
+			}
+			const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+			params.push(limit);
+			return this.db
+				.prepare(`SELECT * FROM decision_audit ${where} ORDER BY created_at DESC LIMIT ?`)
+				.all(...params)
+				.map((r) => ({
+					id: String(r.id),
+					missionId: r.mission_id ? String(r.mission_id) : undefined,
+					taskId: r.task_id ? String(r.task_id) : undefined,
+					approvalId: r.approval_id ? String(r.approval_id) : undefined,
+					action: String(r.action),
+					decidingAuthority: String(r.deciding_authority) as DecisionAuditRecord['decidingAuthority'],
+					requestRecipient: String(r.request_recipient) as DecisionAuditRecord['requestRecipient'],
+					actorId: String(r.actor_id),
+					outcome: String(r.outcome) as DecisionAuditRecord['outcome'],
+					escalationDepth: Number(r.escalation_depth ?? 0),
+					parentApprovalId: r.parent_approval_id ? String(r.parent_approval_id) : undefined,
+					delegatedScopeSummary: r.delegated_scope_summary ? String(r.delegated_scope_summary) : undefined,
+					reason: String(r.reason),
+					notifiedHuman: Boolean(r.notified_human),
+					createdAt: Number(r.created_at),
+				}));
+		}
+		return (this.jsonState?.decisionAudits ?? [])
+			.filter(
+				(d) =>
+					(!filter.missionId || d.missionId === filter.missionId) &&
+					(!filter.recipient || d.requestRecipient === filter.recipient),
+			)
+			.sort((a, b) => b.createdAt - a.createdAt)
+			.slice(0, limit);
 	}
 
 	close(): void {

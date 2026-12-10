@@ -115,7 +115,7 @@ describe('integrationManager & multi-agent workflows', () => {
 			assert.ok(applied.backupId);
 			assert.strictEqual(applied.appliedFiles.length, 4);
 			assert.ok(fs.readFileSync(path.join(codexDir, 'config.toml'), 'utf-8').includes('[mcp_servers.rea]'));
-			assert.ok(fs.readFileSync(path.join(codexDir, 'config.toml'), 'utf-8').includes('[mcp_servers.cocrutv]'));
+			assert.ok(fs.readFileSync(path.join(codexDir, 'config.toml'), 'utf-8').includes('[mcp_servers.ask]'));
 			assert.strictEqual(
 				JSON.parse(fs.readFileSync(claudeJsonPath, 'utf-8')).mcpServers.rea.command,
 				'npx',

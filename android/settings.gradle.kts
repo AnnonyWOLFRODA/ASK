@@ -14,5 +14,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "COCRUTV-Mobile"
+rootProject.name = "ASK-Mobile"
 include(":app")

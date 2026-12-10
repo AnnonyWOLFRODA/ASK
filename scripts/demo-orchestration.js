@@ -50,8 +50,8 @@ async function main() {
 	fs.mkdirSync(demoHome, { recursive: true });
 	initDemoRepo(demoRepo);
 
-	const prevHome = process.env.COCRUTV_HOME;
-	process.env.COCRUTV_HOME = demoHome;
+	const prevHome = process.env.ASK_HOME;
+	process.env.ASK_HOME = demoHome;
 
 	const core = new CocrutvCore({
 		dbPath: path.join(demoHome, 'state.db'),
@@ -243,9 +243,9 @@ async function main() {
 	} finally {
 		core.dispose();
 		if (prevHome === undefined) {
-			delete process.env.COCRUTV_HOME;
+			delete process.env.ASK_HOME;
 		} else {
-			process.env.COCRUTV_HOME = prevHome;
+			process.env.ASK_HOME = prevHome;
 		}
 		if (!keep) {
 			fs.rmSync(tmpBase, { recursive: true, force: true });

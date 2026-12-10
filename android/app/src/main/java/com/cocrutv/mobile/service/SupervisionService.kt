@@ -45,7 +45,7 @@ class SupervisionService : Service() {
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
             val ongoing = NotificationCompat.Builder(this, CHANNEL_SERVICE)
-                .setContentTitle("COCRUTV Supervision Active")
+                .setContentTitle("ASK Supervision Active")
                 .setContentText("Monitoring AI quotas, locks & active agents")
                 .setSmallIcon(android.R.drawable.stat_notify_sync)
                 .setContentIntent(openAppIntent)
@@ -116,8 +116,16 @@ class SupervisionService : Service() {
             val n = JSONObject(rawJson)
             val kind = n.optString("kind")
             val severity = n.optString("severity", "info")
-            val title = n.optString("title", "COCRUTV Alert")
+            val title = n.optString("title", "ASK Alert")
             val message = n.optString("message", "")
+            val recipient = n.optString("recipient", "human")
+            val deliverToUser = if (n.has("deliverToUser")) n.optBoolean("deliverToUser", true) else true
+
+            // Hierarchical routing invariant: NEVER wake the human on Android for internal
+            // orchestrator/agent-only requests or policy-suppressed events.
+            if (recipient != "human" || !deliverToUser || kind == "internal_decision") {
+                return
+            }
 
             if (severity == "warning" && !prefs.notifyMinorWarnings) {
                 return
@@ -127,7 +135,7 @@ class SupervisionService : Service() {
             }
 
             val channel = when (kind) {
-                "intervention_required" -> CHANNEL_INTERVENTION
+                "intervention_required", "unrecoverable_blocker" -> CHANNEL_INTERVENTION
                 "lock_conflict" -> CHANNEL_LOCKS
                 else -> CHANNEL_QUOTA
             }
@@ -191,25 +199,25 @@ class SupervisionService : Service() {
         const val ACTION_LOCAL_STATUS_UPDATED = "com.cocrutv.mobile.LOCAL_STATUS_UPDATED"
         const val EXTRA_DAEMON_URL = "daemon_url"
         const val EXTRA_DAEMON_TOKEN = "daemon_token"
-        const val CHANNEL_SERVICE = "cocrutv_service"
-        const val CHANNEL_INTERVENTION = "cocrutv_intervention"
-        const val CHANNEL_QUOTA = "cocrutv_quota"
-        const val CHANNEL_LOCKS = "cocrutv_locks"
+        const val CHANNEL_SERVICE = "ask_service"
+        const val CHANNEL_INTERVENTION = "ask_intervention"
+        const val CHANNEL_QUOTA = "ask_quota"
+        const val CHANNEL_LOCKS = "ask_locks"
 
         fun ensureNotificationChannels(context: Context) {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
             val mgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             mgr.createNotificationChannel(
-                NotificationChannel(CHANNEL_SERVICE, "Background Supervision", NotificationManager.IMPORTANCE_LOW)
+                NotificationChannel(CHANNEL_SERVICE, "ASK Background Supervision", NotificationManager.IMPORTANCE_LOW)
             )
             mgr.createNotificationChannel(
-                NotificationChannel(CHANNEL_INTERVENTION, "Agent Intervention Requests", NotificationManager.IMPORTANCE_HIGH)
+                NotificationChannel(CHANNEL_INTERVENTION, "ASK Human Arbitration & Blockers", NotificationManager.IMPORTANCE_HIGH)
             )
             mgr.createNotificationChannel(
-                NotificationChannel(CHANNEL_QUOTA, "Quota Thresholds & Exhaustion", NotificationManager.IMPORTANCE_DEFAULT)
+                NotificationChannel(CHANNEL_QUOTA, "ASK Quotas & Mission Status", NotificationManager.IMPORTANCE_DEFAULT)
             )
             mgr.createNotificationChannel(
-                NotificationChannel(CHANNEL_LOCKS, "Anti-Collision Lock Conflicts", NotificationManager.IMPORTANCE_DEFAULT)
+                NotificationChannel(CHANNEL_LOCKS, "ASK Lock Conflicts", NotificationManager.IMPORTANCE_DEFAULT)
             )
         }
     }

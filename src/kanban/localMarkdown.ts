@@ -26,6 +26,7 @@ export function discoverKanbanFile(workspaceRoot: string, overridePath?: string)
 		path.join(workspaceRoot, 'kanban.md'),
 		path.join(workspaceRoot, 'KANBAN.md'),
 		path.join(workspaceRoot, 'docs', 'kanban.md'),
+		path.join(workspaceRoot, '.ask', 'kanban.md'),
 		path.join(workspaceRoot, '.cocrutv', 'kanban.md'),
 	];
 	for (const c of candidates) {
@@ -121,7 +122,7 @@ export function parseKanbanMarkdown(content: string): KanbanTask[] {
 	return tasks;
 }
 
-export function serializeKanbanMarkdown(tasks: KanbanTask[], boardTitle = 'COCRUTV Project Kanban'): string {
+export function serializeKanbanMarkdown(tasks: KanbanTask[], boardTitle = 'ASK Project Kanban'): string {
 	const columns: Record<KanbanStatus, KanbanTask[]> = {
 		todo: [],
 		in_progress: [],

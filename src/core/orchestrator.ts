@@ -8,12 +8,17 @@ import type { SessionLockEngine } from './lockEngine';
 import type { PeerMessageBus } from './peerBus';
 import {
 	loadEffectivePolicy,
+	NON_DELEGATABLE_HUMAN_ACTIONS,
 	PolicyEnforcer,
 	resolveAssignmentCandidates,
 	type AgentCapability,
 	type AskPolicyConfig,
+	type DecidingAuthority,
+	type DelegationScope,
+	type HumanEscalationInfo,
 	type ModelAssignment,
 	type PartialAskPolicyConfig,
+	type RequestRecipient,
 	type SensitiveActionKind,
 	type TaskComplexity,
 	type WorkflowRole,
@@ -31,7 +36,7 @@ import {
 	type QualificationCriterion,
 	type QualificationRunReport,
 } from './qualificationLoop';
-import type { StateStore } from './stateStore';
+import type { DecisionAuditRecord, StateStore } from './stateStore';
 import {
 	detectExternalWorktreeDrift,
 	detectSubmoduleViolations,
@@ -199,10 +204,46 @@ export interface MissionApprovalRequest {
 	scopeHash?: string;
 	expiresAt?: number;
 	consumedAt?: number;
+	/** Authoritative actor legally empowered to decide this request. */
+	decidingAuthority?: DecidingAuthority;
+	/** Target recipient of the request (human vs orchestrator vs agent). */
+	requestRecipient?: RequestRecipient;
+	/** Effective bounded delegation scope (never exceeds user-granted permissions). */
+	delegationScope?: DelegationScope;
+	/** Human escalation metadata when escalated from a sub-agent or orchestrator. */
+	humanEscalation?: HumanEscalationInfo;
+	/** Explicitly indicates whether this request should produce a user-facing notification. */
+	shouldNotifyUser?: boolean;
+	/** Actor identity that resolved the request. */
+	decidedBy?: string;
 	status: 'pending' | 'approved' | 'rejected' | 'expired';
 	decisionNote?: string;
 	createdAt: number;
 	decidedAt?: number;
+}
+
+export interface ApprovalActorContext {
+	authority: 'human' | 'orchestrator' | 'agent' | 'peer';
+	actorId: string;
+}
+
+export interface HierarchicalAuthorizationInput {
+	missionId: string;
+	taskId?: string;
+	action: SensitiveActionKind | 'arbitration';
+	title?: string;
+	prompt: string;
+	reason: string;
+	contextSummary?: string;
+	requestedRecipient?: RequestRecipient;
+	requestedAuthority?: DecidingAuthority;
+	parentDelegationScope?: DelegationScope;
+	escalationDepth?: number;
+	parentApprovalId?: string;
+	escalatedFrom?: 'agent' | 'orchestrator';
+	requestedWriteScopes?: string[];
+	command?: string;
+	actorId?: string;
 }
 
 export interface MissionRecord {
@@ -1202,33 +1243,272 @@ export class MissionOrchestrator {
 		return task;
 	}
 
-	/** Resolves a human approval/arbitration request (enforcing TTL expiration & scope binding) and optionally resumes the blocked mission. */
+	listDecisionAudits(filter: { missionId?: string; recipient?: string; limit?: number } = {}): DecisionAuditRecord[] {
+		return this.opts.store.listDecisionAudits(filter);
+	}
+
+	/**
+	 * Creates or deduplicates a hierarchical authorization request, strictly enforcing that:
+	 * - Delegated requests NEVER exceed user-granted rights or `NON_DELEGATABLE_HUMAN_ACTIONS`.
+	 * - Nested escalations beyond `maxDepth` or parent write/action bounds automatically escalate to `human`.
+	 * - Requests routed to `orchestrator` or `agent` NEVER notify the human (`shouldNotifyUser = false`).
+	 * - Every internal or escalated request is logged to the persistent `decision_audit` ledger.
+	 */
+	requestHierarchicalAuthorization(input: HierarchicalAuthorizationInput): {
+		approval: MissionApprovalRequest;
+		deduplicated: boolean;
+		escalatedToHuman: boolean;
+		privilegeEscalationBlocked: boolean;
+	} {
+		const mission = this.getMission(input.missionId);
+		const policy = mission
+			? this.getPolicy(mission)
+			: loadEffectivePolicy({ homeDir: this.opts.getHomeDir?.() });
+		const enforcer = new PolicyEnforcer(policy);
+		const now = Date.now();
+
+		// Look up parent approval if nested escalation
+		let parentDepth = input.escalationDepth ?? 0;
+		let parentScope = input.parentDelegationScope;
+		if (input.parentApprovalId) {
+			const parentRaw = this.opts.store.getMissionApprovalJson(input.parentApprovalId);
+			if (parentRaw) {
+				try {
+					const parent = JSON.parse(parentRaw) as MissionApprovalRequest;
+					parentDepth = Math.max(parentDepth, (parent.humanEscalation?.escalationDepth ?? 0) + 1);
+					if (!parentScope && parent.delegationScope) {
+						parentScope = parent.delegationScope;
+					}
+				} catch {
+					/* ignore malformed parent */
+				}
+			}
+		}
+
+		const routing = enforcer.resolveAuthorizationRouting({
+			action: input.action,
+			requestedRecipient: input.requestedRecipient,
+			requestedAuthority: input.requestedAuthority,
+			parentDelegationScope: parentScope,
+			escalationDepth: parentDepth,
+			parentApprovalId: input.parentApprovalId,
+			escalatedFrom: input.escalatedFrom,
+			requestedWriteScopes: input.requestedWriteScopes,
+		});
+
+		const scopeHash = computeApprovalScopeHash({
+			missionId: input.missionId,
+			taskId: input.taskId ?? 'mission',
+			kind: input.action,
+			command: input.command ?? input.prompt,
+		});
+
+		// Deduplicate concurrent identical pending requests (same mission, task, kind, scopeHash, recipient)
+		const existingPending = this.listApprovals('pending', 200).find(
+			(a) =>
+				a.missionId === input.missionId &&
+				(a.taskId ?? '') === (input.taskId ?? '') &&
+				a.kind === input.action &&
+				a.scopeHash === scopeHash &&
+				(a.requestRecipient ?? 'human') === routing.requestRecipient,
+		);
+		if (existingPending) {
+			return {
+				approval: existingPending,
+				deduplicated: true,
+				escalatedToHuman: routing.requestRecipient === 'human',
+				privilegeEscalationBlocked: Boolean(routing.humanEscalation.privilegeEscalationBlocked),
+			};
+		}
+
+		const ttlMs = Math.max(10, policy.security.approvalTtlMs ?? 30 * 60 * 1000);
+		const approval: MissionApprovalRequest = {
+			id: `${routing.requestRecipient === 'human' ? 'appr' : 'deleg'}-${randomUUID().slice(0, 8)}`,
+			missionId: input.missionId,
+			taskId: input.taskId,
+			kind: input.action,
+			title: input.title || `${routing.requestRecipient === 'human' ? 'Approval Required' : 'Delegated Authorization'}: ${input.action}`,
+			prompt: input.prompt,
+			reason: routing.humanEscalation.privilegeEscalationBlocked
+				? `${routing.reason} (requested: ${input.reason})`
+				: input.reason || routing.reason,
+			contextSummary: enforcer.sanitizeText(input.contextSummary || input.prompt),
+			scopeHash,
+			expiresAt: now + ttlMs,
+			decidingAuthority: routing.decidingAuthority,
+			requestRecipient: routing.requestRecipient,
+			delegationScope: routing.delegationScope,
+			humanEscalation: routing.humanEscalation,
+			shouldNotifyUser: routing.shouldNotifyUser,
+			status: 'pending',
+			createdAt: now,
+		};
+
+		this.persistApproval(approval);
+		this.opts.store.addDecisionAudit({
+			id: `aud-${randomUUID().slice(0, 10)}`,
+			missionId: approval.missionId,
+			taskId: approval.taskId,
+			approvalId: approval.id,
+			action: approval.kind,
+			decidingAuthority: routing.decidingAuthority,
+			requestRecipient: routing.requestRecipient,
+			actorId: input.actorId || input.escalatedFrom || 'orchestrator',
+			outcome: routing.humanEscalation.privilegeEscalationBlocked
+				? 'denied_privilege_escalation'
+				: routing.humanEscalation.required && parentDepth > 0
+					? 'escalated'
+					: 'requested',
+			escalationDepth: routing.humanEscalation.escalationDepth,
+			parentApprovalId: routing.humanEscalation.parentApprovalId,
+			delegatedScopeSummary: routing.delegationScope.allowedActions.join(',') || 'none',
+			reason: approval.reason,
+			notifiedHuman: routing.shouldNotifyUser,
+			createdAt: now,
+		});
+
+		this.opts.onEvent?.({ type: 'approval_requested', approval });
+		return {
+			approval,
+			deduplicated: false,
+			escalatedToHuman: routing.requestRecipient === 'human',
+			privilegeEscalationBlocked: Boolean(routing.humanEscalation.privilegeEscalationBlocked),
+		};
+	}
+
+	/**
+	 * Resolves an approval/arbitration request (enforcing decidingAuthority, anti-privilege-escalation,
+	 * TTL expiration, and scope binding) and optionally resumes the blocked mission.
+	 */
 	async decideApproval(
 		approvalId: string,
 		decision: 'approved' | 'rejected',
 		note?: string,
 		autoResume = false,
+		actor: ApprovalActorContext = { authority: 'human', actorId: 'human-operator' },
 	): Promise<{ approval: MissionApprovalRequest; mission: MissionRecord | null }> {
 		const raw = this.opts.store.getMissionApprovalJson(approvalId);
 		if (!raw) {
 			throw new Error(`Approval '${approvalId}' not found`);
 		}
 		const approval = JSON.parse(raw) as MissionApprovalRequest;
+		const now = Date.now();
+		const requiredAuthority: DecidingAuthority = approval.decidingAuthority ?? 'human';
+
+		// HARD ANTI-PRIVILEGE-ESCALATION CHECKS
+		if (actor.authority === 'agent' || actor.authority === 'peer') {
+			this.opts.store.addDecisionAudit({
+				id: `aud-${randomUUID().slice(0, 10)}`,
+				missionId: approval.missionId,
+				taskId: approval.taskId,
+				approvalId: approval.id,
+				action: approval.kind,
+				decidingAuthority: requiredAuthority,
+				requestRecipient: approval.requestRecipient ?? 'human',
+				actorId: actor.actorId,
+				outcome: 'denied_privilege_escalation',
+				escalationDepth: approval.humanEscalation?.escalationDepth ?? 0,
+				parentApprovalId: approval.humanEscalation?.parentApprovalId,
+				reason: `Rejected decision by '${actor.authority}' (${actor.actorId}): inter-agent/peer actors can never approve requests`,
+				notifiedHuman: false,
+				createdAt: now,
+			});
+			throw new Error(`Forbidden: actor authority '${actor.authority}' cannot approve or reject '${approvalId}'`);
+		}
+
+		if (requiredAuthority === 'human' && actor.authority !== 'human') {
+			this.opts.store.addDecisionAudit({
+				id: `aud-${randomUUID().slice(0, 10)}`,
+				missionId: approval.missionId,
+				taskId: approval.taskId,
+				approvalId: approval.id,
+				action: approval.kind,
+				decidingAuthority: 'human',
+				requestRecipient: 'human',
+				actorId: actor.actorId,
+				outcome: 'denied_privilege_escalation',
+				escalationDepth: approval.humanEscalation?.escalationDepth ?? 0,
+				parentApprovalId: approval.humanEscalation?.parentApprovalId,
+				reason: `Privilege escalation blocked: '${actor.authority}' (${actor.actorId}) attempted to decide human-only approval '${approval.kind}'`,
+				notifiedHuman: false,
+				createdAt: now,
+			});
+			throw new Error(
+				`Privilege escalation blocked: approval '${approvalId}' (${approval.kind}) strictly requires human authority`,
+			);
+		}
+
+		if (
+			actor.authority === 'orchestrator' &&
+			(approval.kind === 'arbitration' ||
+				NON_DELEGATABLE_HUMAN_ACTIONS.includes(approval.kind))
+		) {
+			this.opts.store.addDecisionAudit({
+				id: `aud-${randomUUID().slice(0, 10)}`,
+				missionId: approval.missionId,
+				taskId: approval.taskId,
+				approvalId: approval.id,
+				action: approval.kind,
+				decidingAuthority: 'human',
+				requestRecipient: 'human',
+				actorId: actor.actorId,
+				outcome: 'denied_privilege_escalation',
+				escalationDepth: approval.humanEscalation?.escalationDepth ?? 0,
+				reason: `Privilege escalation blocked: action '${approval.kind}' is non-delegatable`,
+				notifiedHuman: false,
+				createdAt: now,
+			});
+			throw new Error(`Privilege escalation blocked: action '${approval.kind}' is non-delegatable`);
+		}
+
 		if (approval.status !== 'pending') {
 			throw new Error(`Approval '${approvalId}' was already ${approval.status}`);
 		}
-		const now = Date.now();
 		if (approval.expiresAt && now > approval.expiresAt) {
 			approval.status = 'expired';
 			approval.decidedAt = now;
-			approval.decisionNote = 'Expired before human decision';
+			approval.decisionNote = 'Expired before decision';
 			this.persistApproval(approval);
+			this.opts.store.addDecisionAudit({
+				id: `aud-${randomUUID().slice(0, 10)}`,
+				missionId: approval.missionId,
+				taskId: approval.taskId,
+				approvalId: approval.id,
+				action: approval.kind,
+				decidingAuthority: requiredAuthority,
+				requestRecipient: approval.requestRecipient ?? 'human',
+				actorId: actor.actorId,
+				outcome: 'expired',
+				escalationDepth: approval.humanEscalation?.escalationDepth ?? 0,
+				reason: `Approval '${approvalId}' expired at ${new Date(approval.expiresAt).toISOString()}`,
+				notifiedHuman: false,
+				createdAt: now,
+			});
 			throw new Error(`Approval '${approvalId}' expired at ${new Date(approval.expiresAt).toISOString()}`);
 		}
+
 		approval.status = decision;
 		approval.decisionNote = note;
 		approval.decidedAt = now;
+		approval.decidedBy = `${actor.authority}:${actor.actorId}`;
 		this.persistApproval(approval);
+		this.opts.store.addDecisionAudit({
+			id: `aud-${randomUUID().slice(0, 10)}`,
+			missionId: approval.missionId,
+			taskId: approval.taskId,
+			approvalId: approval.id,
+			action: approval.kind,
+			decidingAuthority: requiredAuthority,
+			requestRecipient: approval.requestRecipient ?? 'human',
+			actorId: actor.actorId,
+			outcome: decision,
+			escalationDepth: approval.humanEscalation?.escalationDepth ?? 0,
+			parentApprovalId: approval.humanEscalation?.parentApprovalId,
+			delegatedScopeSummary: approval.delegationScope?.allowedActions.join(','),
+			reason: note || `${decision} by ${actor.authority}:${actor.actorId}`,
+			notifiedHuman: false,
+			createdAt: now,
+		});
 		this.opts.onEvent?.({ type: 'approval_decided', approval });
 
 		const mission = this.getMission(approval.missionId);
@@ -1670,6 +1950,11 @@ export class MissionOrchestrator {
 		if (sensitiveChecks.length > 0) {
 			const gate = sensitiveChecks[0];
 			const ttlMs = Math.max(10, policy.security.approvalTtlMs ?? 30 * 60 * 1000);
+			const routing = enforcer.resolveAuthorizationRouting({
+				action: gate.action,
+				requestedWriteScopes: task.writeScopes,
+				escalatedFrom: 'orchestrator',
+			});
 			const approval: MissionApprovalRequest = {
 				id: `appr-${randomUUID().slice(0, 8)}`,
 				missionId: mission.id,
@@ -1683,15 +1968,40 @@ export class MissionOrchestrator {
 				),
 				scopeHash: gate.scopeHash,
 				expiresAt: now + ttlMs,
+				decidingAuthority: routing.decidingAuthority,
+				requestRecipient: routing.requestRecipient,
+				delegationScope: routing.delegationScope,
+				humanEscalation: routing.humanEscalation,
+				shouldNotifyUser: routing.shouldNotifyUser,
 				status: 'pending',
 				createdAt: now,
 			};
 			this.persistApproval(approval);
+			this.opts.store.addDecisionAudit({
+				id: `aud-${randomUUID().slice(0, 10)}`,
+				missionId: mission.id,
+				taskId: task.id,
+				approvalId: approval.id,
+				action: gate.action,
+				decidingAuthority: routing.decidingAuthority,
+				requestRecipient: routing.requestRecipient,
+				actorId: agentId,
+				outcome: 'requested',
+				escalationDepth: routing.humanEscalation.escalationDepth,
+				delegatedScopeSummary: routing.delegationScope.allowedActions.join(','),
+				reason: gate.reason,
+				notifiedHuman: routing.shouldNotifyUser,
+				createdAt: now,
+			});
 			task.status = 'waiting_approval';
 			task.pendingApprovalId = approval.id;
-			task.logs.push(`[approval] Paused awaiting human approval (${approval.id}, expires in ${Math.round(ttlMs / 60000)}m): ${gate.reason}`);
+			task.logs.push(`[approval] Paused awaiting ${routing.decidingAuthority} approval (${approval.id}, expires in ${Math.round(ttlMs / 60000)}m): ${gate.reason}`);
 			task.updatedAt = Date.now();
-			this.opts.agents.requestApproval(agentId, approval.prompt);
+			this.opts.agents.requestApproval(agentId, approval.prompt, {
+				decidingAuthority: routing.decidingAuthority,
+				requestRecipient: routing.requestRecipient,
+				escalationDepth: routing.humanEscalation.escalationDepth,
+			});
 			this.opts.onEvent?.({ type: 'approval_requested', approval });
 			this.persistMission(mission);
 			return;
@@ -2209,6 +2519,14 @@ export class MissionOrchestrator {
 		agentId: string,
 		reason: string,
 	): void {
+		const now = Date.now();
+		const policy = this.getPolicy(mission);
+		const enforcer = new PolicyEnforcer(policy);
+		const routing = enforcer.resolveAuthorizationRouting({
+			action: 'arbitration',
+			escalatedFrom: 'orchestrator',
+			blocking: true,
+		});
 		const approval: MissionApprovalRequest = {
 			id: `arb-${randomUUID().slice(0, 8)}`,
 			missionId: mission.id,
@@ -2220,11 +2538,31 @@ export class MissionOrchestrator {
 			contextSummary: redactSecrets(
 				`Attempts: ${task.attempts.length}\nLast error: ${task.lastError || reason}`,
 			),
-			expiresAt: Date.now() + Math.max(10, this.getPolicy(mission).security.approvalTtlMs ?? 30 * 60 * 1000),
+			expiresAt: now + Math.max(10, policy.security.approvalTtlMs ?? 30 * 60 * 1000),
+			decidingAuthority: 'human',
+			requestRecipient: 'human',
+			delegationScope: routing.delegationScope,
+			humanEscalation: routing.humanEscalation,
+			shouldNotifyUser: true,
 			status: 'pending',
-			createdAt: Date.now(),
+			createdAt: now,
 		};
 		this.persistApproval(approval);
+		this.opts.store.addDecisionAudit({
+			id: `aud-${randomUUID().slice(0, 10)}`,
+			missionId: mission.id,
+			taskId: task.id,
+			approvalId: approval.id,
+			action: 'arbitration',
+			decidingAuthority: 'human',
+			requestRecipient: 'human',
+			actorId: agentId,
+			outcome: 'escalated',
+			escalationDepth: 1,
+			reason,
+			notifiedHuman: true,
+			createdAt: now,
+		});
 		if (task.worktreePath && fs.existsSync(task.worktreePath)) {
 			task.lastWorktreeState = snapshotWorktreeState(task.worktreePath);
 		}
@@ -2233,7 +2571,11 @@ export class MissionOrchestrator {
 		task.lastError = reason;
 		task.logs.push(`[arbitration] ${reason}`);
 		task.updatedAt = Date.now();
-		this.opts.agents.requestApproval(agentId, `${task.title}: ${reason}`);
+		this.opts.agents.requestApproval(agentId, `${task.title}: ${reason}`, {
+			decidingAuthority: 'human',
+			requestRecipient: 'human',
+			escalationDepth: 1,
+		});
 		this.opts.onEvent?.({ type: 'approval_requested', approval });
 		this.persistMission(mission);
 	}

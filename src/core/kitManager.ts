@@ -3,7 +3,7 @@ import * as https from 'https';
 import * as os from 'os';
 import * as path from 'path';
 import { createHash } from 'crypto';
-import { cocrutvHomeDir } from './config';
+import { askHomeDir, migrateLegacyHomeDir, type LegacyHomeMigrationResult } from './config';
 import {
 	globalPolicyConfigPath,
 	normalizeLegacyConfigToPolicy,
@@ -63,6 +63,7 @@ export interface InstallResult {
 	manifest: InstallManifest;
 	createdLaunchers: string[];
 	configMigration: { migrated: boolean; reason: string };
+	homeMigration?: LegacyHomeMigrationResult;
 	warnings: string[];
 }
 
@@ -391,15 +392,15 @@ export function syncKitProfile(options: {
 	};
 }
 
-export function getInstallManifestPath(homeDir = cocrutvHomeDir()): string {
+export function getInstallManifestPath(homeDir = askHomeDir()): string {
 	return path.join(homeDir, 'install-manifest.json');
 }
 
-export function getStableBinDir(homeDir = cocrutvHomeDir()): string {
+export function getStableBinDir(homeDir = askHomeDir()): string {
 	return path.join(homeDir, 'bin');
 }
 
-export function readInstallManifest(homeDir = cocrutvHomeDir()): InstallManifest | null {
+export function readInstallManifest(homeDir = askHomeDir()): InstallManifest | null {
 	const p = getInstallManifestPath(homeDir);
 	if (!fs.existsSync(p)) {
 		return null;
@@ -457,9 +458,10 @@ export function checkInstallationCompatibility(options: {
 
 /**
  * Unified reproducible install & coordinated update:
- * - Writes stable version-independent shims under `<ASK_HOME>/bin/` (`ask`, `cocrutv`, `ask-mcp`, `cocrutv-mcp`)
+ * - Safely migrates legacy `~/.cocrutv` -> `~/.ask` (non-destructive, idempotent) when upgrading
+ * - Writes stable version-independent shims under `<ASK_HOME>/bin/` (`ask`, `ask-mcp`, plus temporary compatibility shims `cocrutv`, `cocrutv-mcp`)
  * - Preserves all user data (`state.db`, backups, custom settings)
- * - Migrates legacy v3 `config.json` -> v4 `ask.config.json` safely without overwriting user edits
+ * - Migrates legacy v3 `config.json` -> `ask.config.json` safely without overwriting user edits
  * - Records version history in `install-manifest.json` for rollback diagnostics
  */
 export function installOrUpdateAsk(options: {
@@ -468,8 +470,13 @@ export function installOrUpdateAsk(options: {
 	cliScriptPath?: string;
 	mcpScriptPath?: string;
 	externalKitPackPath?: string;
+	migrateLegacy?: boolean;
 }): InstallResult {
-	const homeDir = options.homeDir || cocrutvHomeDir();
+	let homeMigration: LegacyHomeMigrationResult | undefined;
+	if (!options.homeDir && options.migrateLegacy !== false && !process.env.ASK_HOME && !process.env.COCRUTV_HOME) {
+		homeMigration = migrateLegacyHomeDir();
+	}
+	const homeDir = options.homeDir || askHomeDir();
 	const binDir = getStableBinDir(homeDir);
 	fs.mkdirSync(binDir, { recursive: true, mode: 0o700 });
 
@@ -487,7 +494,7 @@ export function installOrUpdateAsk(options: {
 
 	const createdLaunchers: string[] = [];
 	const writePair = (name: string, targetScript: string) => {
-		// Stable Node wrapper so hooks/MCP can reference `~/.cocrutv/bin/ask-cli.cjs` across upgrades
+		// Stable Node wrapper so hooks/MCP can reference `~/.ask/bin/ask.cjs` across upgrades
 		const cjsPath = path.join(binDir, `${name}.cjs`);
 		const cjsContent = `#!/usr/bin/env node\n// ASK stable launcher (v${options.version})\nrequire(${JSON.stringify(targetScript)});\n`;
 		atomicWrite(cjsPath, cjsContent, 0o755);
@@ -507,8 +514,9 @@ export function installOrUpdateAsk(options: {
 	};
 
 	writePair('ask', cliScriptPath);
-	writePair('cocrutv', cliScriptPath);
 	writePair('ask-mcp', mcpScriptPath);
+	// Temporary backward-compatible CLI shims for existing scripts/hooks during COCRUTV -> ASK migration
+	writePair('cocrutv', cliScriptPath);
 	writePair('cocrutv-mcp', mcpScriptPath);
 
 	const legacyConfigPath = path.join(homeDir, 'config.json');
@@ -557,6 +565,7 @@ export function installOrUpdateAsk(options: {
 		manifest,
 		createdLaunchers,
 		configMigration,
+		homeMigration,
 		warnings,
 	};
 }
@@ -569,7 +578,7 @@ export function uninstallAsk(options: {
 	homeDir?: string;
 	purgeUserData?: boolean;
 } = {}): { removed: string[]; preserved: string[] } {
-	const homeDir = options.homeDir || cocrutvHomeDir();
+	const homeDir = options.homeDir || askHomeDir();
 	const binDir = getStableBinDir(homeDir);
 	const removed: string[] = [];
 	const preserved: string[] = [];
@@ -644,15 +653,11 @@ function compareSemver(a: string, b: string): number {
 	return 0;
 }
 
-/**
- * Checks GitHub Releases for a newer ASK release and returns the direct VSIX download URL
- * (enabling automatic update notifications without requiring Visual Studio Marketplace).
- */
-export function checkLatestGitHubRelease(
+function fetchSingleGitHubRelease(
 	currentVersion: string,
-	repoSlug = 'AnnonyWOLFRODA/COCRUTV',
-	timeoutMs = 5000,
-): Promise<GitHubReleaseCheck> {
+	repoSlug: string,
+	timeoutMs: number,
+): Promise<{ statusCode?: number; result: GitHubReleaseCheck }> {
 	return new Promise((resolve) => {
 		const req = https.get(
 			`https://api.github.com/repos/${repoSlug}/releases/latest`,
@@ -669,11 +674,14 @@ export function checkLatestGitHubRelease(
 				res.on('end', () => {
 					if ((res.statusCode ?? 0) < 200 || (res.statusCode ?? 0) >= 300) {
 						resolve({
-							currentVersion,
-							latestVersion: null,
-							updateAvailable: false,
-							checkedAt: Date.now(),
-							error: `GitHub Releases returned HTTP ${res.statusCode}`,
+							statusCode: res.statusCode,
+							result: {
+								currentVersion,
+								latestVersion: null,
+								updateAvailable: false,
+								checkedAt: Date.now(),
+								error: `GitHub Releases returned HTTP ${res.statusCode}`,
+							},
 						});
 						return;
 					}
@@ -686,20 +694,26 @@ export function checkLatestGitHubRelease(
 						const latest = (data.tag_name || '').replace(/^v/i, '') || null;
 						const vsix = (data.assets || []).find((a) => (a.name || '').endsWith('.vsix'));
 						resolve({
-							currentVersion,
-							latestVersion: latest,
-							updateAvailable: Boolean(latest && compareSemver(latest, currentVersion) > 0),
-							releaseUrl: data.html_url,
-							vsixDownloadUrl: vsix?.browser_download_url,
-							checkedAt: Date.now(),
+							statusCode: res.statusCode,
+							result: {
+								currentVersion,
+								latestVersion: latest,
+								updateAvailable: Boolean(latest && compareSemver(latest, currentVersion) > 0),
+								releaseUrl: data.html_url,
+								vsixDownloadUrl: vsix?.browser_download_url,
+								checkedAt: Date.now(),
+							},
 						});
 					} catch (err) {
 						resolve({
-							currentVersion,
-							latestVersion: null,
-							updateAvailable: false,
-							checkedAt: Date.now(),
-							error: err instanceof Error ? err.message : String(err),
+							statusCode: res.statusCode,
+							result: {
+								currentVersion,
+								latestVersion: null,
+								updateAvailable: false,
+								checkedAt: Date.now(),
+								error: err instanceof Error ? err.message : String(err),
+							},
 						});
 					}
 				});
@@ -707,22 +721,45 @@ export function checkLatestGitHubRelease(
 		);
 		req.on('error', (err) => {
 			resolve({
-				currentVersion,
-				latestVersion: null,
-				updateAvailable: false,
-				checkedAt: Date.now(),
-				error: err.message,
+				result: {
+					currentVersion,
+					latestVersion: null,
+					updateAvailable: false,
+					checkedAt: Date.now(),
+					error: err.message,
+				},
 			});
 		});
 		req.on('timeout', () => {
 			req.destroy();
 			resolve({
-				currentVersion,
-				latestVersion: null,
-				updateAvailable: false,
-				checkedAt: Date.now(),
-				error: 'Timed out contacting GitHub Releases API',
+				result: {
+					currentVersion,
+					latestVersion: null,
+					updateAvailable: false,
+					checkedAt: Date.now(),
+					error: 'Timed out contacting GitHub Releases API',
+				},
 			});
 		});
 	});
+}
+
+/**
+ * Checks GitHub Releases for a newer ASK release and returns the direct VSIX download URL
+ * (enabling automatic update notifications without requiring Visual Studio Marketplace).
+ * Uses canonical `AnnonyWOLFRODA/ASK` and falls back silently to legacy `AnnonyWOLFRODA/COCRUTV`
+ * if the repository rename has not yet occurred.
+ */
+export async function checkLatestGitHubRelease(
+	currentVersion: string,
+	repoSlug = process.env.ASK_GITHUB_RELEASE_REPO || 'AnnonyWOLFRODA/ASK',
+	timeoutMs = 5000,
+): Promise<GitHubReleaseCheck> {
+	const primary = await fetchSingleGitHubRelease(currentVersion, repoSlug, timeoutMs);
+	if (primary.statusCode === 404 && repoSlug === 'AnnonyWOLFRODA/ASK') {
+		const fallback = await fetchSingleGitHubRelease(currentVersion, 'AnnonyWOLFRODA/COCRUTV', timeoutMs);
+		return fallback.result;
+	}
+	return primary.result;
 }

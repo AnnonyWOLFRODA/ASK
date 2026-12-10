@@ -2,7 +2,7 @@ import * as fs from 'fs';
 import * as http from 'http';
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { CONFIG_SECTION, readConfig, setProviderEnabled } from './config';
+import { CONFIG_SECTION, LEGACY_CONFIG_SECTION, readConfig, setProviderEnabled } from './config';
 import { redactSecrets } from './core/config';
 import { CocrutvCore, CocrutvDaemonServer, readDaemonAdminToken } from './core/daemon';
 import {
@@ -16,13 +16,15 @@ import {
 	startBackgroundDaemon,
 } from './core/integrationManager';
 import { installOrUpdateAsk, loadKitCatalog, syncKitProfile } from './core/kitManager';
-import { shouldTriggerIntrusiveAlert } from './core/notificationHub';
+import { evaluateNotificationDelivery } from './core/notificationHub';
 import {
+	globalPolicyConfigPath,
 	loadEffectivePolicy,
 	projectPolicyConfigPath,
 	savePolicyConfig,
 	type EffortLevel,
 	type ExecutionEngineId,
+	type NotificationProfile,
 	type OrchestrationProviderId,
 } from './core/policyConfig';
 import { discoverAvailableModels } from './core/projectGraph';
@@ -40,15 +42,20 @@ import {
 } from './sessionPopover';
 import { StatusBarManager } from './statusBar';
 
-const SECRET_LINEAR_KEY = 'cocrutv.secret.linearApiKey';
-const SECRET_GITHUB_TOKEN = 'cocrutv.secret.githubToken';
-const SECRET_NOTION_KEY = 'cocrutv.secret.notionApiKey';
+const SECRET_LINEAR_KEY = 'ask.secret.linearApiKey';
+const SECRET_GITHUB_TOKEN = 'ask.secret.githubToken';
+const SECRET_NOTION_KEY = 'ask.secret.notionApiKey';
+const LEGACY_SECRET_LINEAR_KEY = 'cocrutv.secret.linearApiKey';
+const LEGACY_SECRET_GITHUB_TOKEN = 'cocrutv.secret.githubToken';
+const LEGACY_SECRET_NOTION_KEY = 'cocrutv.secret.notionApiKey';
 
 const POLL_INTERVAL_MS = 2 * 60000;
 const CACHE_TTL_MS = 115000;
 const BACKOFF_STEPS_MS = [4 * 60000, 8 * 60000, 16 * 60000];
-const SNAPSHOT_CACHE_KEY = 'usageTracker.snapshots.v3';
-const MAPPINGS_KEY = 'claudeUsage.modelMappings';
+const SNAPSHOT_CACHE_KEY = 'ask.snapshots.v4';
+const LEGACY_SNAPSHOT_CACHE_KEY = 'usageTracker.snapshots.v3';
+const MAPPINGS_KEY = 'ask.modelMappings';
+const LEGACY_MAPPINGS_KEY = 'claudeUsage.modelMappings';
 
 interface CachedSnapshots {
 	fetchedAt: number;
@@ -109,13 +116,15 @@ export function activate(context: vscode.ExtensionContext) {
 		(context.extension?.packageJSON?.version as string | undefined) ?? '4.0.1';
 
 	function getMappings(): CombinedState['modelMappings'] {
-		const fromGlobal = context.globalState.get<CombinedState['modelMappings']>(MAPPINGS_KEY);
+		const fromGlobal =
+			context.globalState.get<CombinedState['modelMappings']>(MAPPINGS_KEY) ??
+			context.globalState.get<CombinedState['modelMappings']>(LEGACY_MAPPINGS_KEY);
 		if (fromGlobal && fromGlobal.length > 0) {
 			return fromGlobal;
 		}
-		const fromConfig = vscode.workspace
-			.getConfiguration(CONFIG_SECTION)
-			.get<CombinedState['modelMappings']>('modelMappings');
+		const fromConfig =
+			vscode.workspace.getConfiguration(CONFIG_SECTION).get<CombinedState['modelMappings']>('modelMappings') ??
+			vscode.workspace.getConfiguration(LEGACY_CONFIG_SECTION).get<CombinedState['modelMappings']>('modelMappings');
 		if (fromConfig && fromConfig.length > 0) {
 			return fromConfig;
 		}
@@ -147,9 +156,28 @@ export function activate(context: vscode.ExtensionContext) {
 	async function syncKanbanSecrets(): Promise<void> {
 		try {
 			const wsCfg = vscode.workspace.getConfiguration(CONFIG_SECTION);
-			let linear = (await context.secrets.get(SECRET_LINEAR_KEY)) ?? '';
-			const github = (await context.secrets.get(SECRET_GITHUB_TOKEN)) ?? '';
-			let notion = (await context.secrets.get(SECRET_NOTION_KEY)) ?? '';
+			let linear =
+				(await context.secrets.get(SECRET_LINEAR_KEY)) ??
+				(await context.secrets.get(LEGACY_SECRET_LINEAR_KEY)) ??
+				'';
+			const github =
+				(await context.secrets.get(SECRET_GITHUB_TOKEN)) ??
+				(await context.secrets.get(LEGACY_SECRET_GITHUB_TOKEN)) ??
+				'';
+			let notion =
+				(await context.secrets.get(SECRET_NOTION_KEY)) ??
+				(await context.secrets.get(LEGACY_SECRET_NOTION_KEY)) ??
+				'';
+			// Idempotently migrate legacy SecretStorage keys to canonical `ask.secret.*` keys
+			if (linear && !(await context.secrets.get(SECRET_LINEAR_KEY))) {
+				await context.secrets.store(SECRET_LINEAR_KEY, linear);
+			}
+			if (github && !(await context.secrets.get(SECRET_GITHUB_TOKEN))) {
+				await context.secrets.store(SECRET_GITHUB_TOKEN, github);
+			}
+			if (notion && !(await context.secrets.get(SECRET_NOTION_KEY))) {
+				await context.secrets.store(SECRET_NOTION_KEY, notion);
+			}
 
 			const linearInspect = wsCfg.inspect<string>('kanban.linearApiKey');
 			for (const [target, rawVal] of [
@@ -294,7 +322,7 @@ export function activate(context: vscode.ExtensionContext) {
 			daemonUrl = null;
 		}
 
-		const forceInProcess = process.env.COCRUTV_INPROCESS_DAEMON === '1';
+		const forceInProcess = process.env.ASK_INPROCESS_DAEMON === '1' || process.env.COCRUTV_INPROCESS_DAEMON === '1';
 		if (!forceInProcess) {
 			try {
 				const existing = await getDaemonProcessStatus(cfg.daemonHost, cfg.daemonPort);
@@ -350,7 +378,7 @@ export function activate(context: vscode.ExtensionContext) {
 				activeDaemonKey = nextKey;
 				applyState();
 			} else {
-				console.error('[COCRUTV Daemon]', msg);
+				console.error('[ASK Daemon]', msg);
 			}
 		}
 	}
@@ -679,7 +707,7 @@ export function activate(context: vscode.ExtensionContext) {
 			if (provider === 'local') {
 				const wsRoot = cfg.workspaceRoot;
 				if (!wsRoot || !fs.existsSync(wsRoot)) {
-					vscode.window.showWarningMessage('ASK Local Kanban: Open a workspace folder first, or set claude-usage-monitor.kanban.filePath.');
+					vscode.window.showWarningMessage('ASK Local Kanban: Open a workspace folder first, or set ask.kanban.filePath.');
 					return;
 				}
 				const targetFile = cfg.kanbanFilePath
@@ -746,15 +774,15 @@ export function activate(context: vscode.ExtensionContext) {
 			applyState();
 		},
 		onIntegrationAction: async (action) => {
-			await vscode.commands.executeCommand('claude-usage-monitor.configureIntegration', action);
+			await vscode.commands.executeCommand('ask.configureIntegration', action);
 			getProtectionSummary(true);
 			applyState();
 		},
 		onRunDoctor: async () => {
-			await vscode.commands.executeCommand('claude-usage-monitor.runDoctor');
+			await vscode.commands.executeCommand('ask.runDoctor');
 		},
 		onCopyMcpConfig: async () => {
-			await vscode.commands.executeCommand('claude-usage-monitor.copyMcpConfig');
+			await vscode.commands.executeCommand('ask.copyMcpConfig');
 		},
 		onCreateMission: async ({ title, objective, startImmediately }) => {
 			const workspaceRoot = getWorkspaceRoot();
@@ -881,10 +909,12 @@ export function activate(context: vscode.ExtensionContext) {
 		},
 	});
 
-	// Surface only genuine interventions, blocked lock conflicts, and critical alerts as intrusive popups.
+	// Surface ONLY eligible human-addressed alerts according to hierarchical policy & active profile (autonomous/balanced/debug).
 	const unsubNotif = core.notifications.addSink(async (n) => {
 		const cfg = readConfig();
-		if (!cfg.desktopNotifications || !shouldTriggerIntrusiveAlert(n, cfg)) {
+		const pol = loadEffectivePolicy({ workspaceRoot: getWorkspaceRoot() }).notifications;
+		const delivery = evaluateNotificationDelivery(n, cfg, pol);
+		if (!cfg.desktopNotifications || !delivery.deliverIntrusive || n.payload?.recipient === 'orchestrator' || n.payload?.recipient === 'agent') {
 			return;
 		}
 		if (!core.store.claimIntrusiveDispatch(`vscode:${n.id}`)) {
@@ -895,6 +925,16 @@ export function activate(context: vscode.ExtensionContext) {
 			(n.dedupKey.startsWith('quota-exhausted:') || n.dedupKey.startsWith('quota-error:')) &&
 			!core.store.claimIntrusiveDispatch(`vscode:${n.dedupKey}`)
 		) {
+			return;
+		}
+		if (n.kind === 'mission_completed') {
+			const choice = await vscode.window.showInformationMessage(
+				`ASK: ${n.title} — ${n.message}`,
+				'Open ASK Panel',
+			);
+			if (choice === 'Open ASK Panel') {
+				panel.show(core.getCombinedState(), buildSupervision());
+			}
 			return;
 		}
 		if (n.kind === 'intervention_required' && n.payload?.approvalId) {
@@ -1020,7 +1060,9 @@ export function activate(context: vscode.ExtensionContext) {
 	void ensureDaemonStarted();
 
 	// Warm start from cache so the bar has a number before the first poll lands.
-	const cached = context.globalState.get<CachedSnapshots>(SNAPSHOT_CACHE_KEY);
+	const cached =
+		context.globalState.get<CachedSnapshots>(SNAPSHOT_CACHE_KEY) ??
+		context.globalState.get<CachedSnapshots>(LEGACY_SNAPSHOT_CACHE_KEY);
 	if (cached?.providers) {
 		for (const [id, entry] of Object.entries(cached.providers)) {
 			core.registry.restoreSnapshot(id as ProviderId, reviveSnapshot(entry.snapshot), entry.error);
@@ -1057,32 +1099,46 @@ export function activate(context: vscode.ExtensionContext) {
 	});
 
 	const onConfig = vscode.workspace.onDidChangeConfiguration(async (e) => {
+		const affects = (sub: string) =>
+			e.affectsConfiguration(`${CONFIG_SECTION}.${sub}`) ||
+			e.affectsConfiguration(`${LEGACY_CONFIG_SECTION}.${sub}`);
 		if (
-			e.affectsConfiguration(`${CONFIG_SECTION}.providers`) ||
-			e.affectsConfiguration(`${CONFIG_SECTION}.codexPath`) ||
-			e.affectsConfiguration(`${CONFIG_SECTION}.routaticDbPath`) ||
-			e.affectsConfiguration(`${CONFIG_SECTION}.copilotToken`) ||
-			e.affectsConfiguration(`${CONFIG_SECTION}.directApis`)
+			affects('providers') ||
+			affects('codexPath') ||
+			affects('antigravityPath') ||
+			affects('routaticDbPath') ||
+			affects('copilotToken') ||
+			affects('directApis')
 		) {
 			core.registry.invalidateDetection();
 			await refresh();
-		} else if (e.affectsConfiguration(`${CONFIG_SECTION}.routaticLimits`)) {
+		} else if (affects('routaticLimits')) {
 			await refresh();
-		} else if (e.affectsConfiguration(`${CONFIG_SECTION}.kanban`)) {
+		} else if (affects('kanban')) {
 			await core.kanban.syncAll().catch(() => {});
 			applyState();
-		} else if (e.affectsConfiguration(`${CONFIG_SECTION}.daemon`)) {
+		} else if (affects('daemon')) {
 			await ensureDaemonStarted(true);
-		} else if (e.affectsConfiguration(CONFIG_SECTION)) {
+		} else if (e.affectsConfiguration(CONFIG_SECTION) || e.affectsConfiguration(LEGACY_CONFIG_SECTION)) {
 			applyState();
 		}
 	});
 
-	const showPopup = vscode.commands.registerCommand('claude-usage-monitor.showPopup', () => {
+	// Helper registering canonical `ask.<name>` plus an invisible temporary `claude-usage-monitor.<name>` alias
+	const registeredCmds: vscode.Disposable[] = [];
+	function registerCommandWithLegacyAlias(
+		shortName: string,
+		callback: (...args: any[]) => unknown,
+	): void {
+		registeredCmds.push(vscode.commands.registerCommand(`ask.${shortName}`, callback));
+		registeredCmds.push(vscode.commands.registerCommand(`claude-usage-monitor.${shortName}`, callback));
+	}
+
+	registerCommandWithLegacyAlias('showPopup', () => {
 		panel.show(core.getCombinedState(), buildSupervision());
 	});
 
-	const refreshCmd = vscode.commands.registerCommand('claude-usage-monitor.refresh', async () => {
+	registerCommandWithLegacyAlias('refresh', async () => {
 		if (timer) {
 			clearTimeout(timer);
 			timer = null;
@@ -1093,9 +1149,7 @@ export function activate(context: vscode.ExtensionContext) {
 		scheduleNext();
 	});
 
-	const toggleProviders = vscode.commands.registerCommand(
-		'claude-usage-monitor.toggleProviders',
-		async () => {
+	registerCommandWithLegacyAlias('toggleProviders', async () => {
 			const cfg = readConfig();
 			const states = core.registry.states();
 			const picked = await vscode.window.showQuickPick(
@@ -1127,9 +1181,7 @@ export function activate(context: vscode.ExtensionContext) {
 		},
 	);
 
-	const editMappings = vscode.commands.registerCommand(
-		'claude-usage-monitor.editMappings',
-		async () => {
+	registerCommandWithLegacyAlias('editMappings', async () => {
 			const mappings = getMappings();
 			type Item = vscode.QuickPickItem & { mapping: (typeof mappings)[number] | null };
 			const items: Item[] = mappings.map((m) => ({
@@ -1202,182 +1254,161 @@ export function activate(context: vscode.ExtensionContext) {
 		},
 	);
 
-	const openSettings = vscode.commands.registerCommand(
-		'claude-usage-monitor.openSettings',
-		() => {
-			vscode.commands.executeCommand('workbench.action.openSettings', CONFIG_SECTION);
-		},
-	);
+	registerCommandWithLegacyAlias('openSettings', () => {
+		vscode.commands.executeCommand('workbench.action.openSettings', CONFIG_SECTION);
+	});
 
-	const releaseAllLocksCmd = vscode.commands.registerCommand(
-		'claude-usage-monitor.releaseAllLocks',
-		() => {
-			const released = core.locks.releaseAllLocks();
-			applyState();
-			vscode.window.showInformationMessage(`COCRUTV: Released ${released} active lock(s).`);
-		},
-	);
+	registerCommandWithLegacyAlias('releaseAllLocks', () => {
+		const released = core.locks.releaseAllLocks();
+		applyState();
+		vscode.window.showInformationMessage(`ASK: Released ${released} active lock(s).`);
+	});
 
-	const syncKanbanCmd = vscode.commands.registerCommand(
-		'claude-usage-monitor.syncKanban',
-		async () => {
-			const res = await core.kanban.syncAll();
-			applyState();
-			vscode.window.showInformationMessage(`COCRUTV: Synced ${res.tasks.length} Kanban task(s).`);
-		},
-	);
+	registerCommandWithLegacyAlias('syncKanban', async () => {
+		const res = await core.kanban.syncAll();
+		applyState();
+		vscode.window.showInformationMessage(`ASK: Synced ${res.tasks.length} Kanban task(s).`);
+	});
 
-	const copyMcpConfigCmd = vscode.commands.registerCommand(
-		'claude-usage-monitor.copyMcpConfig',
-		async () => {
-			const serverPath = path.join(context.extensionPath, 'dist', 'mcp-server.js');
-			const mcpJson = JSON.stringify(
-				{
-					mcpServers: {
-						cocrutv: {
-							command: 'node',
-							args: [serverPath],
-						},
+	registerCommandWithLegacyAlias('copyMcpConfig', async () => {
+		const serverPath = path.join(context.extensionPath, 'dist', 'mcp-server.js');
+		const mcpJson = JSON.stringify(
+			{
+				mcpServers: {
+					ask: {
+						command: 'node',
+						args: [serverPath],
 					},
 				},
-				null,
-				2,
+			},
+			null,
+			2,
+		);
+		await vscode.env.clipboard.writeText(mcpJson);
+		vscode.window.showInformationMessage('ASK MCP server config copied to clipboard.');
+	});
+
+	registerCommandWithLegacyAlias('startDaemon', async () => {
+		await ensureDaemonStarted();
+		vscode.window.showInformationMessage(
+			daemonUrl
+				? `ASK Core Daemon active at ${daemonUrl}`
+				: 'ASK Core Daemon is disabled in settings.',
+		);
+	});
+
+	registerCommandWithLegacyAlias('runDoctor', async (silent = false) => {
+		const workspaceRoot =
+			vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || readConfig().workspaceRoot;
+		const report = await runDoctor(core, { workspaceRoot });
+		if (!silent) {
+			const lines = [
+				`# ASK Workstation Diagnostics (v${report.cocrutvVersion})`,
+				``,
+				`- **Node**: ${report.nodeVersion}`,
+				`- **ASK Home**: \`${report.cocrutvHome}\``,
+				`- **Workspace**: \`${report.workspaceRoot}\``,
+				``,
+				`## Checks`,
+				...report.checks.map(
+					(c) => `- **[${c.status.toUpperCase()}] ${c.label}**: ${c.detail}`,
+				),
+			];
+			const doc = await vscode.workspace.openTextDocument({
+				content: lines.join('\n'),
+				language: 'markdown',
+			});
+			await vscode.window.showTextDocument(doc, { preview: true, preserveFocus: true });
+		}
+		return report;
+	});
+
+	registerCommandWithLegacyAlias('configureIntegration', async (overrideAction?: string) => {
+		const workspaceRoot =
+			vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || readConfig().workspaceRoot;
+		const cliScriptPath = path.join(context.extensionPath, 'dist', 'cli.js');
+		const mcpScriptPath = path.join(context.extensionPath, 'dist', 'mcp-server.js');
+		let action = overrideAction;
+		if (!action) {
+			const picked = await vscode.window.showQuickPick(
+				[
+					{
+						id: 'preview-workspace',
+						label: 'Preview Workspace Claude Code & Codex Integration (Dry Run)',
+						detail: `Target: ${workspaceRoot}`,
+					},
+					{
+						id: 'preview-global',
+						label: 'Preview Global (~/.claude & ~/.codex) Integration (Dry Run)',
+						detail: 'Read-only diff preview; global settings are never modified automatically',
+					},
+					{
+						id: 'apply-workspace',
+						label: 'Apply Workspace Integration (Creates Automatic Backup)',
+						detail: `Updates ${workspaceRoot}/.claude, .mcp.json & .codex non-destructively`,
+					},
+					{
+						id: 'rollback-latest',
+						label: 'Rollback Latest Integration Backup',
+						detail: `${listIntegrationBackups(getDefaultBackupRoot()).length} backup(s) available`,
+					},
+				],
+				{ placeHolder: 'Choose ASK Claude Code / Codex integration action' },
 			);
-			await vscode.env.clipboard.writeText(mcpJson);
-			vscode.window.showInformationMessage('COCRUTV MCP server config copied to clipboard.');
-		},
-	);
-
-	const startDaemonCmd = vscode.commands.registerCommand(
-		'claude-usage-monitor.startDaemon',
-		async () => {
-			await ensureDaemonStarted();
-			vscode.window.showInformationMessage(
-				daemonUrl
-					? `COCRUTV Core Daemon active at ${daemonUrl}`
-					: 'COCRUTV Core Daemon is disabled in settings.',
-			);
-		},
-	);
-
-	const runDoctorCmd = vscode.commands.registerCommand(
-		'claude-usage-monitor.runDoctor',
-		async (silent = false) => {
-			const workspaceRoot =
-				vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || readConfig().workspaceRoot;
-			const report = await runDoctor(core, { workspaceRoot });
-			if (!silent) {
-				const lines = [
-					`# COCRUTV Workstation Diagnostics (v${report.cocrutvVersion})`,
-					``,
-					`- **Node**: ${report.nodeVersion}`,
-					`- **COCRUTV Home**: \`${report.cocrutvHome}\``,
-					`- **Workspace**: \`${report.workspaceRoot}\``,
-					``,
-					`## Checks`,
-					...report.checks.map(
-						(c) => `- **[${c.status.toUpperCase()}] ${c.label}**: ${c.detail}`,
-					),
-				];
-				const doc = await vscode.workspace.openTextDocument({
-					content: lines.join('\n'),
-					language: 'markdown',
-				});
-				await vscode.window.showTextDocument(doc, { preview: true, preserveFocus: true });
-			}
-			return report;
-		},
-	);
-
-	const configureIntegrationCmd = vscode.commands.registerCommand(
-		'claude-usage-monitor.configureIntegration',
-		async (overrideAction?: string) => {
-			const workspaceRoot =
-				vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || readConfig().workspaceRoot;
-			const cliScriptPath = path.join(context.extensionPath, 'dist', 'cli.js');
-			const mcpScriptPath = path.join(context.extensionPath, 'dist', 'mcp-server.js');
-			let action = overrideAction;
-			if (!action) {
-				const picked = await vscode.window.showQuickPick(
-					[
-						{
-							id: 'preview-workspace',
-							label: 'Preview Workspace Claude Code & Codex Integration (Dry Run)',
-							detail: `Target: ${workspaceRoot}`,
-						},
-						{
-							id: 'preview-global',
-							label: 'Preview Global (~/.claude & ~/.codex) Integration (Dry Run)',
-							detail: 'Read-only diff preview; global settings are never modified automatically',
-						},
-						{
-							id: 'apply-workspace',
-							label: 'Apply Workspace Integration (Creates Automatic Backup)',
-							detail: `Updates ${workspaceRoot}/.claude, .mcp.json & .codex non-destructively`,
-						},
-						{
-							id: 'rollback-latest',
-							label: 'Rollback Latest Integration Backup',
-							detail: `${listIntegrationBackups(getDefaultBackupRoot()).length} backup(s) available`,
-						},
-					],
-					{ placeHolder: 'Choose COCRUTV Claude Code / Codex integration action' },
-				);
-				action = picked?.id;
-			}
-			if (!action) {
-				return undefined;
-			}
-			if (action === 'preview-workspace' || action === 'preview-global') {
-				const scope = action === 'preview-global' ? 'global' : 'workspace';
-				const plan = planIntegration({ scope, workspaceRoot, cliScriptPath, mcpScriptPath });
-				const preview = [
-					`# COCRUTV Integration Dry-Run Preview (${scope})`,
-					``,
-					...plan.files.map(
-						(f) =>
-							`## ${f.label} (\`${f.targetPath}\`) — ${f.changed ? (f.existed ? 'MERGE' : 'CREATE') : 'UNCHANGED'}\n\`\`\`diff\n${f.diffPreview}\n\`\`\``,
-					),
-					``,
-					scope === 'global'
-						? `To apply global changes safely from terminal with backup: \`cocrutv integrate --scope global --apply --yes\``
-						: `Run \`cocrutv integrate --scope workspace --apply\` or choose "Apply Workspace Integration" to apply.`,
-				].join('\n\n');
-				const doc = await vscode.workspace.openTextDocument({
-					content: preview,
-					language: 'markdown',
-				});
-				await vscode.window.showTextDocument(doc, { preview: true, preserveFocus: true });
-				return plan;
-			}
-			if (action === 'apply-workspace') {
-				const plan = planIntegration({
-					scope: 'workspace',
-					workspaceRoot,
-					cliScriptPath,
-					mcpScriptPath,
-				});
-				const res = applyIntegration(plan, getDefaultBackupRoot());
-				vscode.window.showInformationMessage(
-					res.backupId
-						? `COCRUTV: Applied workspace integration (backup ${res.backupId}).`
-						: 'COCRUTV: Workspace integration is already up-to-date.',
-				);
-				return res;
-			}
-			if (action === 'rollback-latest') {
-				const res = rollbackIntegration(getDefaultBackupRoot());
-				vscode.window.showInformationMessage(
-					`COCRUTV: Rolled back backup ${res.backupId}.`,
-				);
-				return res;
-			}
+			action = picked?.id;
+		}
+		if (!action) {
 			return undefined;
-		},
-	);
+		}
+		if (action === 'preview-workspace' || action === 'preview-global') {
+			const scope = action === 'preview-global' ? 'global' : 'workspace';
+			const plan = planIntegration({ scope, workspaceRoot, cliScriptPath, mcpScriptPath });
+			const preview = [
+				`# ASK Integration Dry-Run Preview (${scope})`,
+				``,
+				...plan.files.map(
+					(f) =>
+						`## ${f.label} (\`${f.targetPath}\`) — ${f.changed ? (f.existed ? 'MERGE' : 'CREATE') : 'UNCHANGED'}\n\`\`\`diff\n${f.diffPreview}\n\`\`\``,
+				),
+				``,
+				scope === 'global'
+					? `To apply global changes safely from terminal with backup: \`ask integrate --scope global --apply --yes\``
+					: `Run \`ask integrate --scope workspace --apply\` or choose "Apply Workspace Integration" to apply.`,
+			].join('\n\n');
+			const doc = await vscode.workspace.openTextDocument({
+				content: preview,
+				language: 'markdown',
+			});
+			await vscode.window.showTextDocument(doc, { preview: true, preserveFocus: true });
+			return plan;
+		}
+		if (action === 'apply-workspace') {
+			const plan = planIntegration({
+				scope: 'workspace',
+				workspaceRoot,
+				cliScriptPath,
+				mcpScriptPath,
+			});
+			const res = applyIntegration(plan, getDefaultBackupRoot());
+			vscode.window.showInformationMessage(
+				res.backupId
+					? `ASK: Applied workspace integration (backup ${res.backupId}).`
+					: 'ASK: Workspace integration is already up-to-date.',
+			);
+			return res;
+		}
+		if (action === 'rollback-latest') {
+			const res = rollbackIntegration(getDefaultBackupRoot());
+			vscode.window.showInformationMessage(
+				`ASK: Rolled back backup ${res.backupId}.`,
+			);
+			return res;
+		}
+		return undefined;
+	});
 
-	const createMissionCmd = vscode.commands.registerCommand(
-		'claude-usage-monitor.createMission',
+	registerCommandWithLegacyAlias(
+		'createMission',
 		async (overrideInput?: { title?: string; objective: string; start?: boolean }) => {
 			let objective = overrideInput?.objective?.trim() || '';
 			let title = overrideInput?.title?.trim() || '';
@@ -1432,9 +1463,7 @@ export function activate(context: vscode.ExtensionContext) {
 		},
 	);
 
-	const selectProfileCmd = vscode.commands.registerCommand(
-		'claude-usage-monitor.selectProfile',
-		async (overrideProfile?: string) => {
+	registerCommandWithLegacyAlias('selectProfile', async (overrideProfile?: string) => {
 			const workspaceRoot = getWorkspaceRoot();
 			const policy = loadEffectivePolicy({ workspaceRoot });
 			const catalog = loadKitCatalog(policy.externalKitPackPath || undefined, version);
@@ -1476,6 +1505,49 @@ export function activate(context: vscode.ExtensionContext) {
 		},
 	);
 
+	registerCommandWithLegacyAlias(
+		'setNotificationProfile',
+		async (overrideProfile?: NotificationProfile, scope: 'global' | 'project' = 'global') => {
+			let profile = overrideProfile;
+			if (!profile) {
+				const picked = await vscode.window.showQuickPick(
+					[
+						{
+							label: 'autonomous',
+							description: 'Minimal alerts — only indispensable human decisions, unrecoverable blockers, critical events & mission end',
+						},
+						{
+							label: 'balanced',
+							description: 'Standard alerts — suppresses internal orchestrator/agent requests & sub-task chatter',
+						},
+						{
+							label: 'debug',
+							description: 'Full diagnostic Activity Log (internal agent decisions remain non-intrusive)',
+						},
+					],
+					{ title: 'ASK: Select Notification Profile', placeHolder: 'Choose global or project notification verbosity' },
+				);
+				profile = picked?.label as NotificationProfile | undefined;
+			}
+			if (!profile) {
+				return undefined;
+			}
+			const targetPath =
+				scope === 'project'
+					? projectPolicyConfigPath(getWorkspaceRoot())
+					: globalPolicyConfigPath();
+			savePolicyConfig(targetPath, { notifications: { profile } });
+			if (scope === 'global') {
+				await vscode.workspace
+					.getConfiguration(CONFIG_SECTION)
+					.update('notifications.profile', profile, vscode.ConfigurationTarget.Global);
+			}
+			applyState();
+			vscode.window.showInformationMessage(`ASK: Notification profile set to '${profile}' (${scope}).`);
+			return profile;
+		},
+	);
+
 	context.subscriptions.push(
 		{
 			dispose: () => {
@@ -1494,19 +1566,7 @@ export function activate(context: vscode.ExtensionContext) {
 		panel,
 		onFocus,
 		onConfig,
-		showPopup,
-		refreshCmd,
-		toggleProviders,
-		editMappings,
-		openSettings,
-		releaseAllLocksCmd,
-		syncKanbanCmd,
-		copyMcpConfigCmd,
-		startDaemonCmd,
-		runDoctorCmd,
-		configureIntegrationCmd,
-		createMissionCmd,
-		selectProfileCmd,
+		...registeredCmds,
 	);
 
 	return {

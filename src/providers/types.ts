@@ -5,7 +5,7 @@
  * shape so the status bar and the panel never special-case a provider.
  */
 
-export type ProviderId = 'claude' | 'codex' | 'routatic' | 'copilot' | 'direct';
+export type ProviderId = 'claude' | 'codex' | 'antigravity' | 'routatic' | 'copilot' | 'direct';
 
 /** `short` = rolling window of a day or less, `long` = weekly/monthly. */
 export type WindowScope = 'short' | 'long';

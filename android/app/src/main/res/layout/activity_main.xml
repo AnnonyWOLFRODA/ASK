@@ -13,7 +13,7 @@
         <TextView
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="COCRUTV Mobile"
+            android:text="ASK Mobile"
             android:textColor="@color/cocrutv_text"
             android:textSize="22sp"
             android:textStyle="bold" />
@@ -23,7 +23,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="4dp"
-            android:text="Connecting to COCRUTV Core Daemon..."
+            android:text="Connecting to ASK Control Plane Daemon..."
             android:textColor="@color/cocrutv_muted"
             android:textSize="12sp" />
 
