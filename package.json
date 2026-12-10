@@ -2,7 +2,7 @@
   "name": "claude-opencode-usage-tracker",
   "displayName": "ASK — Agent Supervision Kernel (COCRUTV)",
   "description": "ASK (Agent Supervision Kernel): multi-provider agent orchestration (DAG missions, worktree isolation, qualification loops, human arbitration), AgentKit-compatible profiles & peer bus, verified quota tracking, atomic anti-collision locks, MCP server, Kanban sync & Android remote control",
-  "version": "4.0.0",
+  "version": "4.0.1",
   "bin": {
     "ask": "./dist/cli.js",
     "ask-mcp": "./dist/mcp-server.js",

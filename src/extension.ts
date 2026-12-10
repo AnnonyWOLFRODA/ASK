@@ -4,7 +4,7 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import { CONFIG_SECTION, readConfig, setProviderEnabled } from './config';
 import { redactSecrets } from './core/config';
-import { CocrutvCore, CocrutvDaemonServer } from './core/daemon';
+import { CocrutvCore, CocrutvDaemonServer, readDaemonAdminToken } from './core/daemon';
 import {
 	applyIntegration,
 	getDaemonProcessStatus,
@@ -106,7 +106,7 @@ function collectAvailableModels(combined: CombinedState): PanelAvailableModel[] 
 
 export function activate(context: vscode.ExtensionContext) {
 	const version =
-		(context.extension?.packageJSON?.version as string | undefined) ?? '4.0.0';
+		(context.extension?.packageJSON?.version as string | undefined) ?? '4.0.1';
 
 	function getMappings(): CombinedState['modelMappings'] {
 		const fromGlobal = context.globalState.get<CombinedState['modelMappings']>(MAPPINGS_KEY);
@@ -229,6 +229,10 @@ export function activate(context: vscode.ExtensionContext) {
 			}
 			if (cfg.daemonToken) {
 				headers.Authorization = `Bearer ${cfg.daemonToken}`;
+			}
+			const adminToken = readDaemonAdminToken();
+			if (adminToken) {
+				headers['X-ASK-Admin-Token'] = adminToken;
 			}
 			const req = http.request(
 				{

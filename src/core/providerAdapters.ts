@@ -6,13 +6,16 @@ import { randomUUID } from 'crypto';
 import { resolveCodexBinary } from '../providers/codex';
 import { redactSecrets } from './config';
 import {
+	ADAPTER_SECURITY_PROFILES,
 	PolicyEnforcer,
+	type AdapterSecurityProfile,
 	type AskPolicyConfig,
 	type EffortLevel,
 	type EngineCatalogEntry,
 	type ExecutionEngineId,
 	type ModelAssignment,
 	type OrchestrationProviderId,
+	type SensitiveActionKind,
 	type WorkflowRole,
 } from './policyConfig';
 
@@ -32,10 +35,14 @@ export interface AgentTaskExecutionRequest {
 	resumeSessionId?: string;
 	/** Reserved write scopes passed for transparency and guardrails. */
 	writeScopes?: string[];
+	/** Explicitly approved sensitive actions for this single task execution. */
+	approvedActions?: SensitiveActionKind[];
 	/** Maximum execution time in milliseconds. */
 	timeoutMs: number;
 	/** Optional abort signal for cancellation or pause. */
 	signal?: AbortSignal;
+	/** Optional callback invoked with the spawned OS child PID for crash reconciliation. */
+	onSpawn?: (pid: number) => void;
 	/** Optional progress log callback. */
 	onLog?: (chunk: string) => void;
 }
@@ -140,6 +147,7 @@ function spawnWithTimeout(params: {
 	stdinText?: string;
 	shell?: boolean;
 	signal?: AbortSignal;
+	onSpawn?: (pid: number) => void;
 	onLog?: (chunk: string) => void;
 }): Promise<{ exitCode: number | null; stdout: string; stderr: string; timedOut: boolean; aborted: boolean }> {
 	return new Promise((resolve) => {
@@ -158,6 +166,9 @@ function spawnWithTimeout(params: {
 				windowsHide: true,
 				stdio: ['pipe', 'pipe', 'pipe'],
 			});
+			if (child.pid) {
+				params.onSpawn?.(child.pid);
+			}
 		} catch (err) {
 			resolve({
 				exitCode: 1,
@@ -343,11 +354,29 @@ export class ClaudeCodeAdapter implements AgentExecutionAdapter {
 		if (req.resumeSessionId) {
 			args.push('--resume', req.resumeSessionId);
 		}
+		const approvedSet = new Set<SensitiveActionKind>(req.approvedActions ?? []);
+		const defaultDisallowed: string[] = [
+			'Bash(git reset --hard:*)',
+			'Bash(git clean -f:*)',
+			'Bash(git checkout main:*)',
+			'Bash(git checkout master:*)',
+			'Bash(git branch -D:*)',
+			'Bash(git branch -f:*)',
+			'Bash(rm -rf /:*)',
+		];
+		if (!approvedSet.has('git_push')) {
+			defaultDisallowed.push('Bash(git push:*)');
+		}
+
 		const allowed = Array.from(
 			new Set([...(policy.security.allowedTools ?? []), ...(entry?.allowedTools ?? [])]),
 		);
 		const disallowed = Array.from(
-			new Set([...(policy.security.disallowedTools ?? []), ...(entry?.disallowedTools ?? [])]),
+			new Set([
+				...defaultDisallowed,
+				...(policy.security.disallowedTools ?? []),
+				...(entry?.disallowedTools ?? []),
+			]),
 		);
 		if (allowed.length > 0) {
 			args.push('--allowedTools', allowed.join(','));
@@ -355,13 +384,22 @@ export class ClaudeCodeAdapter implements AgentExecutionAdapter {
 		if (disallowed.length > 0) {
 			args.push('--disallowedTools', disallowed.join(','));
 		}
-		if (entry?.sandboxMode === 'read-only' || req.role === 'auditor' || req.role === 'reviewer') {
-			args.push('--permission-mode', 'plan');
+		const isReadOnly =
+			entry?.sandboxMode === 'read-only' ||
+			req.role === 'auditor' ||
+			req.role === 'reviewer' ||
+			req.role === 'orchestrator';
+		if (isReadOnly) {
+			// Real CLI-enforced restriction: confines file tools to cwd, removes Bash/WebFetch, refuses bypassPermissions
+			args.push('--restricted', '--permission-prompts', 'none');
 		} else {
-			args.push('--permission-mode', 'acceptEdits');
+			args.push('--permission-mode', 'acceptEdits', '--permission-prompts', 'none');
 		}
 
-		const env = enforcer.buildSanitizedEnv(process.env, ['CLAUDE_CONFIG_DIR', 'ANTHROPIC_API_KEY']);
+		const env = {
+			...enforcer.buildSanitizedEnv(process.env, ['CLAUDE_CONFIG_DIR', 'ANTHROPIC_API_KEY']),
+			...enforcer.buildGitPushGuardEnv(approvedSet),
+		};
 		const isCmd = process.platform === 'win32' && /\.(?:cmd|bat)$/i.test(bin);
 		const run = await spawnWithTimeout({
 			command: bin,
@@ -372,6 +410,7 @@ export class ClaudeCodeAdapter implements AgentExecutionAdapter {
 			timeoutMs: req.timeoutMs,
 			shell: isCmd,
 			signal: req.signal,
+			onSpawn: req.onSpawn,
 			onLog: req.onLog,
 		});
 
@@ -514,9 +553,13 @@ export class CodexCliAdapter implements AgentExecutionAdapter {
 			};
 		}
 
+		const approvedSet = new Set<SensitiveActionKind>(req.approvedActions ?? []);
 		const lastMsgFile = path.join(os.tmpdir(), `ask-codex-last-${randomUUID()}.txt`);
 		const sandboxMode =
-			req.role === 'auditor' || req.role === 'reviewer' || entry?.sandboxMode === 'read-only'
+			req.role === 'auditor' ||
+			req.role === 'reviewer' ||
+			req.role === 'orchestrator' ||
+			entry?.sandboxMode === 'read-only'
 				? 'read-only'
 				: 'workspace-write';
 
@@ -525,11 +568,18 @@ export class CodexCliAdapter implements AgentExecutionAdapter {
 			args.push('--model', req.assignment.model);
 		}
 		const mappedEffort = req.assignment.effort === 'max' ? 'high' : req.assignment.effort;
+		args.push('-c', 'approval_policy="never"');
 		args.push('-c', `model_reasoning_effort="${mappedEffort}"`);
+		if (sandboxMode === 'workspace-write' && !approvedSet.has('external_network_write')) {
+			args.push('-c', 'sandbox_workspace_write.network_access=false');
+		}
 		// Read prompt from stdin (`-`) to avoid OS command-line length and quoting limits.
 		args.push('-');
 
-		const env = enforcer.buildSanitizedEnv(process.env, ['CODEX_HOME', 'OPENAI_API_KEY']);
+		const env = {
+			...enforcer.buildSanitizedEnv(process.env, ['CODEX_HOME', 'OPENAI_API_KEY']),
+			...enforcer.buildGitPushGuardEnv(approvedSet),
+		};
 		const isCmd = process.platform === 'win32' && /\.(?:cmd|bat)$/i.test(bin);
 		const run = await spawnWithTimeout({
 			command: bin,
@@ -540,10 +590,12 @@ export class CodexCliAdapter implements AgentExecutionAdapter {
 			timeoutMs: req.timeoutMs,
 			shell: isCmd,
 			signal: req.signal,
+			onSpawn: req.onSpawn,
 			onLog: req.onLog,
 		});
 
 		let summary = '';
+		let streamError = '';
 		let sessionId: string | undefined;
 		let tokensUsed = 0;
 
@@ -568,6 +620,8 @@ export class CodexCliAdapter implements AgentExecutionAdapter {
 				const ev = JSON.parse(trimmed) as {
 					type?: string;
 					thread_id?: string;
+					message?: string;
+					error?: { message?: string } | string;
 					usage?: { input_tokens?: number; output_tokens?: number };
 					item?: { text?: string; type?: string };
 				};
@@ -580,14 +634,23 @@ export class CodexCliAdapter implements AgentExecutionAdapter {
 				if (!summary && ev.item?.text) {
 					summary = redactSecrets(ev.item.text);
 				}
+				if (ev.type === 'error' && ev.message) {
+					streamError = redactSecrets(String(ev.message));
+				} else if (ev.type === 'turn.failed' && ev.error) {
+					const errMsg = typeof ev.error === 'string' ? ev.error : ev.error.message;
+					if (errMsg) {
+						streamError = redactSecrets(String(errMsg));
+					}
+				}
 			} catch {
 				/* ignore non-JSON line */
 			}
 		}
 
-		const combinedErr = `${run.stderr}\n${summary}`;
+		const combinedErr = `${streamError}\n${run.stderr}\n${summary}`;
 		const quotaExhausted = detectQuotaError(combinedErr);
 		const ok = run.exitCode === 0 && !run.timedOut && !run.aborted && !quotaExhausted;
+		const resolvedError = streamError || run.stderr.trim() || `Codex CLI exited with code ${run.exitCode}`;
 
 		return {
 			ok,
@@ -599,7 +662,7 @@ export class CodexCliAdapter implements AgentExecutionAdapter {
 			sessionId,
 			exitCode: run.exitCode,
 			durationMs: Date.now() - started,
-			summary: summary.slice(0, 4000) || (ok ? 'Completed' : run.stderr.trim().slice(0, 1000) || 'Failed'),
+			summary: summary.slice(0, 4000) || (ok ? 'Completed' : resolvedError.slice(0, 1000)),
 			stdout: run.stdout,
 			stderr: run.stderr,
 			error: ok
@@ -608,7 +671,7 @@ export class CodexCliAdapter implements AgentExecutionAdapter {
 					? `Timed out after ${req.timeoutMs}ms`
 					: run.aborted
 						? 'Aborted'
-						: run.stderr.trim() || `Codex CLI exited with code ${run.exitCode}`,
+						: resolvedError.slice(0, 1000),
 			quotaExhausted,
 			tokensUsed: tokensUsed > 0 ? tokensUsed : undefined,
 		};
@@ -695,7 +758,11 @@ export class GenericCliAdapter implements AgentExecutionAdapter {
 				)
 			: this.defaultArgsBuilder(req);
 
-		const env = enforcer.buildSanitizedEnv(process.env);
+		const approvedSet = new Set<SensitiveActionKind>(req.approvedActions ?? []);
+		const env = {
+			...enforcer.buildSanitizedEnv(process.env),
+			...enforcer.buildGitPushGuardEnv(approvedSet),
+		};
 		const isCmd = process.platform === 'win32' && /\.(?:cmd|bat)$/i.test(bin);
 		const run = await spawnWithTimeout({
 			command: bin,
@@ -706,6 +773,7 @@ export class GenericCliAdapter implements AgentExecutionAdapter {
 			timeoutMs: req.timeoutMs,
 			shell: isCmd,
 			signal: req.signal,
+			onSpawn: req.onSpawn,
 			onLog: req.onLog,
 		});
 
@@ -775,7 +843,8 @@ export class DeterministicLocalAdapter implements AgentExecutionAdapter {
 			};
 		}
 
-		const evalRes = enforcer.evaluateShellCommand(command);
+		const approvedSet = new Set<SensitiveActionKind>(req.approvedActions ?? []);
+		const evalRes = enforcer.evaluateShellCommand(command, approvedSet, { cwd: req.cwd });
 		if (!evalRes.allowed) {
 			return {
 				ok: false,
@@ -793,7 +862,10 @@ export class DeterministicLocalAdapter implements AgentExecutionAdapter {
 			};
 		}
 
-		const env = enforcer.buildSanitizedEnv(process.env);
+		const env = {
+			...enforcer.buildSanitizedEnv(process.env),
+			...enforcer.buildGitPushGuardEnv(approvedSet),
+		};
 		const run = await spawnWithTimeout({
 			command,
 			args: [],
@@ -802,6 +874,7 @@ export class DeterministicLocalAdapter implements AgentExecutionAdapter {
 			timeoutMs: req.timeoutMs,
 			shell: true,
 			signal: req.signal,
+			onSpawn: req.onSpawn,
 			onLog: req.onLog,
 		});
 
@@ -884,5 +957,9 @@ export class AdapterRegistry {
 			results.push(await adapter.detect(entry));
 		}
 		return results;
+	}
+
+	getSecurityProfiles(): Record<ExecutionEngineId, AdapterSecurityProfile> {
+		return ADAPTER_SECURITY_PROFILES;
 	}
 }

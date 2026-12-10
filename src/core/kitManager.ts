@@ -1,4 +1,5 @@
 import * as fs from 'fs';
+import * as https from 'https';
 import * as os from 'os';
 import * as path from 'path';
 import { createHash } from 'crypto';
@@ -142,7 +143,7 @@ export function resolveBuiltinAssetsDir(): string {
 	return candidates.find((c) => fs.existsSync(c)) ?? candidates[0];
 }
 
-export function loadKitCatalog(packPath?: string, currentVersion = '4.0.0'): KitProfileCatalog {
+export function loadKitCatalog(packPath?: string, currentVersion = '4.0.1'): KitProfileCatalog {
 	if (packPath && packPath.trim()) {
 		const resolved = path.resolve(packPath.trim());
 		const manifestPath = path.join(resolved, 'agentkit.json');
@@ -153,15 +154,23 @@ export function loadKitCatalog(packPath?: string, currentVersion = '4.0.0'): Kit
 		}
 		const raw = JSON.parse(fs.readFileSync(activeManifest, 'utf-8')) as {
 			version?: string;
-			profiles?: Record<string, string[]>;
+			profiles?: Record<string, string[] | { skills?: string[] }>;
 			global_skills?: string[];
 			globalSkills?: string[];
 		};
+		const normalizedProfiles: Record<string, string[]> = {};
+		for (const [k, v] of Object.entries(raw.profiles ?? {})) {
+			if (Array.isArray(v)) {
+				normalizedProfiles[k] = v.map(String);
+			} else if (v && typeof v === 'object' && Array.isArray(v.skills)) {
+				normalizedProfiles[k] = v.skills.map(String);
+			}
+		}
 		return {
 			source: 'external_pack',
 			packPath: resolved,
 			version: String(raw.version || '1.0.0'),
-			profiles: raw.profiles ?? {},
+			profiles: normalizedProfiles,
 			globalSkills: raw.globalSkills ?? raw.global_skills ?? [],
 		};
 	}
@@ -185,11 +194,15 @@ function validateSafeTargetPath(targetRoot: string, relPosix: string): string {
 	if (relCheck.startsWith('..') || path.isAbsolute(relCheck)) {
 		throw new Error(`Managed path escapes target root: ${relPosix}`);
 	}
-	// Reject symlink escapes when path or parent exists
-	if (fs.existsSync(full)) {
-		const realFull = fs.realpathSync(full);
-		const realRoot = fs.realpathSync(resolvedRoot);
-		const realRel = path.relative(realRoot, realFull);
+	// Reject symlink escapes on both target AND any existing ancestor directory
+	const realRoot = fs.realpathSync(resolvedRoot);
+	let probe = full;
+	while (!fs.existsSync(probe) && probe !== resolvedRoot && path.dirname(probe) !== probe) {
+		probe = path.dirname(probe);
+	}
+	if (fs.existsSync(probe)) {
+		const realProbe = fs.realpathSync(probe);
+		const realRel = path.relative(realRoot, realProbe);
 		if (realRel.startsWith('..') || path.isAbsolute(realRel)) {
 			throw new Error(`Managed path escapes target root via symlink: ${relPosix}`);
 		}
@@ -329,6 +342,20 @@ export function syncKitProfile(options: {
 			atomicWrite(abs, desired.get(ch.relPath)!);
 		} else if (ch.action === 'remove' && fs.existsSync(abs)) {
 			fs.unlinkSync(abs);
+			// Prune empty parent directories inside targetDir without touching non-empty user dirs
+			let dir = path.dirname(abs);
+			while (dir !== targetDir && dir.startsWith(targetDir + path.sep)) {
+				try {
+					if (fs.readdirSync(dir).length === 0) {
+						fs.rmdirSync(dir);
+						dir = path.dirname(dir);
+					} else {
+						break;
+					}
+				} catch {
+					break;
+				}
+			}
 		}
 	}
 
@@ -336,16 +363,22 @@ export function syncKitProfile(options: {
 	for (const [rel, data] of desired.entries()) {
 		nextFiles[rel] = sha256Bytes(data);
 	}
-	const nextState: KitSyncState = {
-		owner: 'ASK-Kit',
-		schema: 1,
-		profile,
-		scope,
-		kitVersion: catalog.version,
-		packPath: catalog.source === 'external_pack' ? catalog.packPath : '',
-		files: nextFiles,
-	};
-	atomicWrite(statePath, JSON.stringify(nextState, null, 2) + '\n');
+	if (options.clean && Object.keys(nextFiles).length === 0) {
+		if (fs.existsSync(statePath)) {
+			fs.unlinkSync(statePath);
+		}
+	} else {
+		const nextState: KitSyncState = {
+			owner: 'ASK-Kit',
+			schema: 1,
+			profile,
+			scope,
+			kitVersion: catalog.version,
+			packPath: catalog.source === 'external_pack' ? catalog.packPath : '',
+			files: nextFiles,
+		};
+		atomicWrite(statePath, JSON.stringify(nextState, null, 2) + '\n');
+	}
 
 	return {
 		profile,
@@ -588,4 +621,108 @@ export function uninstallAsk(options: {
 	}
 
 	return { removed, preserved };
+}
+
+export interface GitHubReleaseCheck {
+	currentVersion: string;
+	latestVersion: string | null;
+	updateAvailable: boolean;
+	releaseUrl?: string;
+	vsixDownloadUrl?: string;
+	checkedAt: number;
+	error?: string;
+}
+
+function compareSemver(a: string, b: string): number {
+	const pa = a.replace(/^v/i, '').split(/[-+]/)[0].split('.').map((n) => Number(n) || 0);
+	const pb = b.replace(/^v/i, '').split(/[-+]/)[0].split('.').map((n) => Number(n) || 0);
+	for (let i = 0; i < 3; i++) {
+		if ((pa[i] ?? 0) !== (pb[i] ?? 0)) {
+			return (pa[i] ?? 0) > (pb[i] ?? 0) ? 1 : -1;
+		}
+	}
+	return 0;
+}
+
+/**
+ * Checks GitHub Releases for a newer ASK release and returns the direct VSIX download URL
+ * (enabling automatic update notifications without requiring Visual Studio Marketplace).
+ */
+export function checkLatestGitHubRelease(
+	currentVersion: string,
+	repoSlug = 'AnnonyWOLFRODA/COCRUTV',
+	timeoutMs = 5000,
+): Promise<GitHubReleaseCheck> {
+	return new Promise((resolve) => {
+		const req = https.get(
+			`https://api.github.com/repos/${repoSlug}/releases/latest`,
+			{
+				timeout: timeoutMs,
+				headers: {
+					'User-Agent': `ASK/${currentVersion}`,
+					Accept: 'application/vnd.github+json',
+				},
+			},
+			(res) => {
+				let raw = '';
+				res.on('data', (c) => (raw += c.toString()));
+				res.on('end', () => {
+					if ((res.statusCode ?? 0) < 200 || (res.statusCode ?? 0) >= 300) {
+						resolve({
+							currentVersion,
+							latestVersion: null,
+							updateAvailable: false,
+							checkedAt: Date.now(),
+							error: `GitHub Releases returned HTTP ${res.statusCode}`,
+						});
+						return;
+					}
+					try {
+						const data = JSON.parse(raw) as {
+							tag_name?: string;
+							html_url?: string;
+							assets?: Array<{ name?: string; browser_download_url?: string }>;
+						};
+						const latest = (data.tag_name || '').replace(/^v/i, '') || null;
+						const vsix = (data.assets || []).find((a) => (a.name || '').endsWith('.vsix'));
+						resolve({
+							currentVersion,
+							latestVersion: latest,
+							updateAvailable: Boolean(latest && compareSemver(latest, currentVersion) > 0),
+							releaseUrl: data.html_url,
+							vsixDownloadUrl: vsix?.browser_download_url,
+							checkedAt: Date.now(),
+						});
+					} catch (err) {
+						resolve({
+							currentVersion,
+							latestVersion: null,
+							updateAvailable: false,
+							checkedAt: Date.now(),
+							error: err instanceof Error ? err.message : String(err),
+						});
+					}
+				});
+			},
+		);
+		req.on('error', (err) => {
+			resolve({
+				currentVersion,
+				latestVersion: null,
+				updateAvailable: false,
+				checkedAt: Date.now(),
+				error: err.message,
+			});
+		});
+		req.on('timeout', () => {
+			req.destroy();
+			resolve({
+				currentVersion,
+				latestVersion: null,
+				updateAvailable: false,
+				checkedAt: Date.now(),
+				error: 'Timed out contacting GitHub Releases API',
+			});
+		});
+	});
 }

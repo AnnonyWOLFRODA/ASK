@@ -154,7 +154,127 @@ export interface SecurityExecutionPolicy {
 	requireIndependentAuditor: boolean;
 	/** Reject qualification runs if tests were deleted, skipped, or assertions removed. */
 	forbidTestWeakening: boolean;
+	/** Expiration TTL (ms) for pending and granted human approvals (default 30 min). */
+	approvalTtlMs: number;
 }
+
+/** Explicit security boundary documentation distinguishing pre-execution enforcement from post-execution detection and non-enforceable limits. */
+export interface AdapterSecurityProfile {
+	engine: ExecutionEngineId;
+	preExecutionEnforced: string[];
+	postExecutionDetected: string[];
+	nonEnforceableLimits: string[];
+}
+
+export const ADAPTER_SECURITY_PROFILES: Record<ExecutionEngineId, AdapterSecurityProfile> = {
+	'claude-code': {
+		engine: 'claude-code',
+		preExecutionEnforced: [
+			'Sanitized child env strips non-Anthropic secrets and ASK daemon/admin tokens',
+			'GIT_CONFIG_COUNT pushInsteadOf blocks remote git push unless git_push approval is consumed',
+			'Read-only/auditor/reviewer roles run with --restricted --permission-prompts none (confines file tools to cwd, removes Bash/WebFetch)',
+			'Writable roles pass --permission-prompts none and --disallowedTools blocking git push / git reset --hard / git clean -f / branch force ops',
+			'ASK runtime PolicyEnforcer gates declared sensitiveActions before spawning process',
+		],
+		postExecutionDetected: [
+			'verifyWriteScopes() rejects commits touching files outside reserved writeScopes (detection before integration, NOT pre-execution prevention)',
+			'detectSymlinkEscapes() rejects symlinks resolving outside the task worktree before git add',
+			'detectSubmoduleViolations() and verifyUserRepoUntouched() reject unauthorized submodule pointer or main-branch mutations',
+		],
+		nonEnforceableLimits: [
+			'Writable Claude sessions with Bash enabled run under the OS user account without an OS container/VM: indirect scripts or binaries could read user-readable files in $HOME (including ~/.claude/.credentials.json required for Claude OAuth) or unset GIT_CONFIG_COUNT',
+			'Outbound network access to api.anthropic.com is required by Claude CLI itself; full egress isolation requires an external OS sandbox/firewall',
+		],
+	},
+	'codex-cli': {
+		engine: 'codex-cli',
+		preExecutionEnforced: [
+			'OS-level Codex sandbox (-s read-only for auditor/reviewer, -s workspace-write for implementer)',
+			'-c sandbox_workspace_write.network_access=false disables child command network access unless external_network_write is approved',
+			'Sanitized child env strips non-OpenAI secrets and ASK daemon/admin tokens',
+			'GIT_CONFIG_COUNT pushInsteadOf blocks remote git push unless git_push approval is consumed',
+			'ASK runtime PolicyEnforcer gates declared sensitiveActions before spawning process',
+		],
+		postExecutionDetected: [
+			'verifyWriteScopes() rejects commits touching files outside reserved writeScopes before integration',
+			'detectSymlinkEscapes() rejects symlinks resolving outside the task worktree before git add',
+			'detectSubmoduleViolations() and verifyUserRepoUntouched() verify user branch and submodule pointers remained untouched',
+		],
+		nonEnforceableLimits: [
+			'Codex workspace-write sandbox restricts filesystem writes to the workspace/tmp, but does NOT provide a read-chroot: user-readable files outside the worktree remain readable by child commands unless externally containerized',
+			'Codex CLI itself requires access to ~/.codex/auth.json and OpenAI API endpoints to function',
+		],
+	},
+	'gemini-cli': {
+		engine: 'gemini-cli',
+		preExecutionEnforced: [
+			'Sanitized child env strips unrelated secrets and ASK daemon/admin tokens',
+			'GIT_CONFIG_COUNT pushInsteadOf blocks remote git push unless git_push approval is consumed',
+			'ASK runtime PolicyEnforcer gates declared sensitiveActions before spawning process',
+		],
+		postExecutionDetected: [
+			'verifyWriteScopes(), detectSymlinkEscapes(), detectSubmoduleViolations(), and verifyUserRepoUntouched() run before commit/integration',
+		],
+		nonEnforceableLimits: [
+			'Generic CLI adapter relies on the upstream CLI permission model; without an external OS container/VM, child shell commands run under the host user identity',
+		],
+	},
+	'opencode-cli': {
+		engine: 'opencode-cli',
+		preExecutionEnforced: [
+			'Sanitized child env strips unrelated secrets and ASK daemon/admin tokens',
+			'GIT_CONFIG_COUNT pushInsteadOf blocks remote git push unless git_push approval is consumed',
+			'ASK runtime PolicyEnforcer gates declared sensitiveActions before spawning process',
+		],
+		postExecutionDetected: [
+			'verifyWriteScopes(), detectSymlinkEscapes(), detectSubmoduleViolations(), and verifyUserRepoUntouched() run before commit/integration',
+		],
+		nonEnforceableLimits: [
+			'Generic CLI adapter relies on the upstream CLI permission model; without an external OS container/VM, child shell commands run under the host user identity',
+		],
+	},
+	'deterministic-local': {
+		engine: 'deterministic-local',
+		preExecutionEnforced: [
+			'PolicyEnforcer.evaluateShellCommand() inspects command before spawn (hard-blocks destructive git, cross-repo/branch/submodule mutations, credential path reads, and indirect wrapper bypasses)',
+			'Sanitized child env strips ALL API keys/tokens and ASK daemon/admin tokens',
+			'GIT_CONFIG_COUNT pushInsteadOf blocks remote git push unless git_push approval is consumed',
+		],
+		postExecutionDetected: [
+			'verifyWriteScopes(), detectSymlinkEscapes(), detectSubmoduleViolations(), and verifyUserRepoUntouched() run before commit/integration',
+		],
+		nonEnforceableLimits: [
+			'Executes local build/test scripts via host shell without an OS container; a pre-existing repository script invoked by `npm test` runs with host user permissions unless executed inside a container/VM',
+		],
+	},
+	'generic-cli': {
+		engine: 'generic-cli',
+		preExecutionEnforced: [
+			'Sanitized child env strips unrelated secrets and ASK daemon/admin tokens',
+			'GIT_CONFIG_COUNT pushInsteadOf blocks remote git push unless git_push approval is consumed',
+			'ASK runtime PolicyEnforcer gates declared sensitiveActions before spawning process',
+		],
+		postExecutionDetected: [
+			'verifyWriteScopes(), detectSymlinkEscapes(), detectSubmoduleViolations(), and verifyUserRepoUntouched() run before commit/integration',
+		],
+		nonEnforceableLimits: [
+			'Arbitrary user-configured CLI executables run under the host OS user account without an OS container/VM',
+		],
+	},
+	simulated: {
+		engine: 'simulated',
+		preExecutionEnforced: [
+			'In-process test double only — never spawns external OS processes or network calls',
+			'ASK runtime PolicyEnforcer still gates declared sensitiveActions before invoking the test double',
+		],
+		postExecutionDetected: [
+			'verifyWriteScopes(), detectSymlinkEscapes(), detectSubmoduleViolations(), and verifyUserRepoUntouched() still apply when worktrees are enabled',
+		],
+		nonEnforceableLimits: [
+			'Simulated adapter is strictly for deterministic unit/integration testing, not production code execution',
+		],
+	},
+};
 
 export interface AskPolicyConfig {
 	schemaVersion: number;
@@ -227,7 +347,33 @@ const DESTRUCTIVE_COMMAND_PATTERNS: Array<{ pattern: RegExp; action: SensitiveAc
 		action: 'release_publish',
 		reason: 'Publishing a release or package requires explicit human approval',
 	},
+	{
+		pattern: /\bgit\s+(?:-C\s+\S+|--git-dir\b|--work-tree\b)/i,
+		action: 'destructive_fs',
+		reason: 'Targeting another Git repository/worktree via git -C/--git-dir/--work-tree is blocked',
+	},
+	{
+		pattern: /\bgit\s+(?:checkout|switch)\s+(?:-B\s+)?(?:main|master)\b|\bgit\s+branch\s+(?:-[fD]|--force)\b|\bgit\s+update-ref\b/i,
+		action: 'merge_to_main',
+		reason: 'Switching to or force-updating protected/user branches requires explicit human approval',
+	},
+	{
+		pattern: /\bgit\s+submodule\s+(?:set-url|deinit|absorbgitdirs|update\s+[^\n]*--remote)\b|\bgit\s+remote\s+set-url\b/i,
+		action: 'destructive_fs',
+		reason: 'Mutating Git remotes or submodule definitions requires explicit human approval',
+	},
+	{
+		pattern: /(?:~|[%$]HOME|[%$]USERPROFILE|\/root|\/home\/[^/\s]+|[a-zA-Z]:\\Users\\[^\\\s]+)[\\/]\.(?:ssh|aws|gnupg|netrc|npmrc|claude[\\/]\.credentials\.json|codex[\\/]auth\.json|cocrutv[\\/]daemon-admin\.token)/i,
+		action: 'credential_access',
+		reason: 'Direct access to local host credentials or ASK admin tokens is blocked',
+	},
 ];
+
+const INDIRECT_EXEC_WRAPPER_REGEX =
+	/\b(?:bash|sh|zsh|dash|cmd(?:\.exe)?|powershell(?:\.exe)?|pwsh(?:\.exe)?)\s+(?:-[a-z]*c\b|\/c\b|-Command\b|-EncodedCommand\b)|\b(?:node|python3?|perl|ruby)\s+(?:-e|-c)\b|\beval\s+/i;
+
+const INDIRECT_FORBIDDEN_PAYLOAD_REGEX =
+	/(?:git\s+reset\s+--hard|git\s+clean\s+-[a-z]*f|git\s+push|git\s+update-ref|git\s+branch\s+-[fD]|rm\s+-rf\s+\/|daemon-admin\.token|\.credentials\.json|codex[\\/]auth\.json|\.ssh[\\/]|child_process|os\.system|subprocess)/i;
 
 export const DEFAULT_ASK_POLICY: AskPolicyConfig = {
 	schemaVersion: 2,
@@ -449,6 +595,7 @@ export const DEFAULT_ASK_POLICY: AskPolicyConfig = {
 		blockedCommandPatterns: [],
 		requireIndependentAuditor: true,
 		forbidTestWeakening: true,
+		approvalTtlMs: 30 * 60 * 1000,
 	},
 };
 
@@ -660,10 +807,11 @@ export class PolicyEnforcer {
 		};
 	}
 
-	/** Inspects a shell command before execution to block destructive ops or gate sensitive ops. */
+	/** Inspects a shell command before execution to block destructive ops, indirect wrappers, or gate sensitive ops. */
 	evaluateShellCommand(
 		command: string,
 		approvedActions: Set<SensitiveActionKind> = new Set(),
+		options: { cwd?: string } = {},
 	): PolicyEvaluationResult {
 		const trimmed = command.trim();
 		if (!trimmed) {
@@ -678,6 +826,43 @@ export class PolicyEnforcer {
 					requiresApproval: false,
 					matchedAction: 'destructive_fs',
 					reason: 'Hard policy block: destructive git reset/clean is strictly forbidden',
+				};
+			}
+		}
+
+		// Block indirect shell/interpreter wrappers smuggling forbidden operations or credential reads
+		if (INDIRECT_EXEC_WRAPPER_REGEX.test(trimmed) && INDIRECT_FORBIDDEN_PAYLOAD_REGEX.test(trimmed)) {
+			if (/\bgit\s+reset\s+--hard\b|\bgit\s+clean\s+-[a-z]*f/i.test(trimmed)) {
+				return {
+					allowed: false,
+					requiresApproval: false,
+					matchedAction: 'destructive_fs',
+					reason: 'Hard policy block: destructive git operation inside indirect shell/interpreter wrapper',
+				};
+			}
+			const isCred = /daemon-admin\.token|\.credentials\.json|codex[\\/]auth\.json|\.ssh/i.test(trimmed);
+			const isPush = /\bgit\s+push\b/i.test(trimmed);
+			const act: SensitiveActionKind = isCred ? 'credential_access' : isPush ? 'git_push' : 'destructive_fs';
+			const evalRes = this.evaluateAction(act, approvedActions);
+			if (!evalRes.allowed) {
+				return {
+					allowed: false,
+					requiresApproval: evalRes.requiresApproval,
+					matchedAction: act,
+					reason: `Indirect wrapper command blocked (${act}): requires explicit human approval`,
+				};
+			}
+		}
+
+		// Block explicit parent traversal escaping cwd in deterministic commands (e.g. `cat ../../secret`)
+		if (options.cwd && /(?:^|\s|["'=])(?:\.\.[/\\]){2,}/.test(trimmed)) {
+			const evalRes = this.evaluateAction('destructive_fs', approvedActions);
+			if (!evalRes.allowed) {
+				return {
+					allowed: false,
+					requiresApproval: evalRes.requiresApproval,
+					matchedAction: 'destructive_fs',
+					reason: 'Parent directory traversal outside task working directory requires human approval',
 				};
 			}
 		}
@@ -712,6 +897,30 @@ export class PolicyEnforcer {
 		}
 
 		return { allowed: true, requiresApproval: false, reason: 'Command permitted' };
+	}
+
+	/**
+	 * Builds Git environment guards that cause `git push` to fail at the Git binary layer
+	 * across remote protocols whenever `git_push` has not been explicitly approved.
+	 */
+	buildGitPushGuardEnv(approvedActions: Set<SensitiveActionKind> = new Set()): Record<string, string> {
+		if (approvedActions.has('git_push')) {
+			return { GIT_TERMINAL_PROMPT: '0' };
+		}
+		return {
+			GIT_TERMINAL_PROMPT: '0',
+			GIT_CONFIG_COUNT: '5',
+			GIT_CONFIG_KEY_0: 'url.ask-push-blocked://.pushInsteadOf',
+			GIT_CONFIG_VALUE_0: 'https://',
+			GIT_CONFIG_KEY_1: 'url.ask-push-blocked://.pushInsteadOf',
+			GIT_CONFIG_VALUE_1: 'http://',
+			GIT_CONFIG_KEY_2: 'url.ask-push-blocked://.pushInsteadOf',
+			GIT_CONFIG_VALUE_2: 'ssh://',
+			GIT_CONFIG_KEY_3: 'url.ask-push-blocked://.pushInsteadOf',
+			GIT_CONFIG_VALUE_3: 'git@',
+			GIT_CONFIG_KEY_4: 'remote.origin.pushurl',
+			GIT_CONFIG_VALUE_4: 'ask-push-blocked://origin-push-requires-human-approval',
+		};
 	}
 
 	/**
