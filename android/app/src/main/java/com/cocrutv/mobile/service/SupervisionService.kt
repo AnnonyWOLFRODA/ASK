@@ -1,0 +1,216 @@
+package com.cocrutv.mobile.service
+
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.IBinder
+import androidx.core.app.NotificationCompat
+import com.cocrutv.mobile.data.CocrutvApiClient
+import com.cocrutv.mobile.data.ConfigPrefs
+import com.cocrutv.mobile.ui.MainActivity
+import com.cocrutv.mobile.widget.AgentWidgetProvider
+import com.cocrutv.mobile.widget.QuotaWidgetProvider
+import org.json.JSONObject
+import java.util.Calendar
+import java.util.concurrent.atomic.AtomicBoolean
+
+class SupervisionService : Service() {
+    private val running = AtomicBoolean(false)
+    private var workerThread: Thread? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        ensureNotificationChannels(this)
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val prefs = ConfigPrefs(this)
+        intent?.getStringExtra(EXTRA_DAEMON_URL)?.takeIf { it.isNotBlank() }?.let {
+            prefs.daemonUrl = it
+        }
+        intent?.getStringExtra(EXTRA_DAEMON_TOKEN)?.let {
+            prefs.daemonToken = it
+        }
+
+        if (running.compareAndSet(false, true)) {
+            val openAppIntent = PendingIntent.getActivity(
+                this,
+                0,
+                Intent(this, MainActivity::class.java),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            val ongoing = NotificationCompat.Builder(this, CHANNEL_SERVICE)
+                .setContentTitle("COCRUTV Supervision Active")
+                .setContentText("Monitoring AI quotas, locks & active agents")
+                .setSmallIcon(android.R.drawable.stat_notify_sync)
+                .setContentIntent(openAppIntent)
+                .setOngoing(true)
+                .build()
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    startForeground(1, ongoing, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+                } else {
+                    startForeground(1, ongoing)
+                }
+            } catch (_: Exception) {
+                startForeground(1, ongoing)
+            }
+
+            workerThread = Thread { runLoop() }.apply { start() }
+        }
+        return START_STICKY
+    }
+
+    private fun broadcastLocalUpdate() {
+        sendBroadcast(Intent(ACTION_LOCAL_STATUS_UPDATED).setPackage(packageName))
+    }
+
+    private fun runLoop() {
+        val prefs = ConfigPrefs(this)
+        val client = CocrutvApiClient(prefs)
+        while (running.get()) {
+            try {
+                client.fetchStatus()
+                QuotaWidgetProvider.refreshAll(this)
+                AgentWidgetProvider.refreshAll(this)
+                broadcastLocalUpdate()
+
+                client.streamSseEvents(
+                    onEvent = { event, data ->
+                        if (event == "status_updated") {
+                            prefs.cachedStatusJson = data
+                            QuotaWidgetProvider.refreshAll(this)
+                            AgentWidgetProvider.refreshAll(this)
+                            broadcastLocalUpdate()
+                        } else if (event == "agent_event" || event == "lock_event") {
+                            try {
+                                client.fetchStatus()
+                                QuotaWidgetProvider.refreshAll(this)
+                                AgentWidgetProvider.refreshAll(this)
+                                broadcastLocalUpdate()
+                            } catch (_: Exception) {
+                            }
+                        } else if (event == "notification") {
+                            handleIncomingNotification(prefs, data)
+                        }
+                    },
+                    isRunning = { running.get() },
+                )
+            } catch (_: Exception) {
+                try {
+                    Thread.sleep(5000L)
+                } catch (_: InterruptedException) {
+                    break
+                }
+            }
+        }
+    }
+
+    private fun handleIncomingNotification(prefs: ConfigPrefs, rawJson: String) {
+        try {
+            val n = JSONObject(rawJson)
+            val kind = n.optString("kind")
+            val severity = n.optString("severity", "info")
+            val title = n.optString("title", "COCRUTV Alert")
+            val message = n.optString("message", "")
+
+            if (severity == "warning" && !prefs.notifyMinorWarnings) {
+                return
+            }
+            if (severity != "critical" && isQuietHours(prefs)) {
+                return
+            }
+
+            val channel = when (kind) {
+                "intervention_required" -> CHANNEL_INTERVENTION
+                "lock_conflict" -> CHANNEL_LOCKS
+                else -> CHANNEL_QUOTA
+            }
+            val notifId = (System.currentTimeMillis() % 100000).toInt() + 100
+            val builder = NotificationCompat.Builder(this, channel)
+                .setSmallIcon(android.R.drawable.ic_dialog_info)
+                .setContentTitle(title)
+                .setContentText(message)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(message))
+                .setAutoCancel(true)
+                .setPriority(if (severity == "critical" || severity == "error") NotificationCompat.PRIORITY_HIGH else NotificationCompat.PRIORITY_DEFAULT)
+
+            val payload = n.optJSONObject("payload")
+            val agentId = payload?.optString("agentId", "") ?: ""
+            if (kind == "intervention_required" && agentId.isNotBlank()) {
+                val approveIntent = PendingIntent.getBroadcast(
+                    this,
+                    notifId + 1,
+                    Intent(this, NotificationActionReceiver::class.java)
+                        .setAction(NotificationActionReceiver.ACTION_APPROVE)
+                        .putExtra(NotificationActionReceiver.EXTRA_AGENT_ID, agentId)
+                        .putExtra(NotificationActionReceiver.EXTRA_NOTIF_ID, notifId),
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                )
+                val rejectIntent = PendingIntent.getBroadcast(
+                    this,
+                    notifId + 2,
+                    Intent(this, NotificationActionReceiver::class.java)
+                        .setAction(NotificationActionReceiver.ACTION_REJECT)
+                        .putExtra(NotificationActionReceiver.EXTRA_AGENT_ID, agentId)
+                        .putExtra(NotificationActionReceiver.EXTRA_NOTIF_ID, notifId),
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                )
+                builder.addAction(android.R.drawable.ic_input_add, "Approve", approveIntent)
+                builder.addAction(android.R.drawable.ic_delete, "Reject", rejectIntent)
+            }
+
+            val mgr = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            mgr.notify(notifId, builder.build())
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun isQuietHours(prefs: ConfigPrefs): Boolean {
+        val start = prefs.quietHoursStart
+        val end = prefs.quietHoursEnd
+        if (start < 0 || end < 0 || start == end) return false
+        val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+        return if (start < end) hour in start until end else (hour >= start || hour < end)
+    }
+
+    override fun onDestroy() {
+        running.set(false)
+        workerThread?.interrupt()
+        super.onDestroy()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    companion object {
+        const val ACTION_LOCAL_STATUS_UPDATED = "com.cocrutv.mobile.LOCAL_STATUS_UPDATED"
+        const val EXTRA_DAEMON_URL = "daemon_url"
+        const val EXTRA_DAEMON_TOKEN = "daemon_token"
+        const val CHANNEL_SERVICE = "cocrutv_service"
+        const val CHANNEL_INTERVENTION = "cocrutv_intervention"
+        const val CHANNEL_QUOTA = "cocrutv_quota"
+        const val CHANNEL_LOCKS = "cocrutv_locks"
+
+        fun ensureNotificationChannels(context: Context) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+            val mgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            mgr.createNotificationChannel(
+                NotificationChannel(CHANNEL_SERVICE, "Background Supervision", NotificationManager.IMPORTANCE_LOW)
+            )
+            mgr.createNotificationChannel(
+                NotificationChannel(CHANNEL_INTERVENTION, "Agent Intervention Requests", NotificationManager.IMPORTANCE_HIGH)
+            )
+            mgr.createNotificationChannel(
+                NotificationChannel(CHANNEL_QUOTA, "Quota Thresholds & Exhaustion", NotificationManager.IMPORTANCE_DEFAULT)
+            )
+            mgr.createNotificationChannel(
+                NotificationChannel(CHANNEL_LOCKS, "Anti-Collision Lock Conflicts", NotificationManager.IMPORTANCE_DEFAULT)
+            )
+        }
+    }
+}

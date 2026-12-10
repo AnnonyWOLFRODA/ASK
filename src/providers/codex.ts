@@ -1,7 +1,7 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { spawn } from 'child_process';
+import { execFileSync, spawn } from 'child_process';
 import {
 	labelForWindowMinutes,
 	type DetectionResult,
@@ -64,35 +64,74 @@ export function codexHome(): string {
 	return process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
 }
 
-function fromPath(): string | null {
+function fromPathCandidates(): string[] {
 	const raw = process.env.PATH;
 	if (!raw) {
-		return null;
+		return [];
 	}
+	const out: string[] = [];
+	const names = process.platform === 'win32' ? ['codex.exe', 'codex.cmd'] : ['codex'];
 	for (const dir of raw.split(path.delimiter)) {
 		if (!dir) {
 			continue;
 		}
-		const candidate = path.join(dir, `codex${EXE}`);
-		try {
-			if (fs.statSync(candidate).isFile()) {
-				return candidate;
+		for (const name of names) {
+			const candidate = path.join(dir, name);
+			try {
+				if (fs.statSync(candidate).isFile() && !out.includes(candidate)) {
+					out.push(candidate);
+				}
+			} catch {
+				/* next */
 			}
-		} catch {
-			/* next */
 		}
 	}
-	return null;
+	return out;
+}
+
+function compareSemverPaths(a: string, b: string): number {
+	const extract = (p: string): number[] => {
+		const m = p.match(/openai\.chatgpt-(\d+(?:\.\d+)*)/i);
+		return m ? m[1].split('.').map((n) => Number(n) || 0) : [0];
+	};
+	const va = extract(a);
+	const vb = extract(b);
+	const len = Math.max(va.length, vb.length);
+	for (let i = 0; i < len; i++) {
+		const diff = (va[i] ?? 0) - (vb[i] ?? 0);
+		if (diff !== 0) {
+			return diff;
+		}
+	}
+	return a.localeCompare(b);
+}
+
+function isRunnableCodexBinary(candidate: string): boolean {
+	try {
+		const isCmd = process.platform === 'win32' && /\.(?:cmd|bat)$/i.test(candidate);
+		execFileSync(candidate, ['--version'], {
+			timeout: 3000,
+			stdio: 'ignore',
+			windowsHide: true,
+			shell: isCmd,
+		});
+		return true;
+	} catch {
+		return false;
+	}
 }
 
 /**
  * The VS Code / Cursor ChatGPT extension ships the same binary the CLI uses,
  * under `openai.chatgpt-<version>-<target>/bin/<arch>/codex`. On machines where
- * only the extension is installed, this is the only copy that exists.
+ * only the extension is installed (or where a PATH shim is broken across Node versions),
+ * this binary is reliable and self-contained.
  */
-function fromEditorExtensions(): string | null {
+function fromEditorExtensions(): string[] {
 	const home = os.homedir();
 	const roots = [
+		path.join(home, '.antigravity', 'extensions'),
+		path.join(home, '.antigravity-server', 'extensions'),
 		path.join(home, '.vscode-server', 'extensions'),
 		path.join(home, '.vscode', 'extensions'),
 		path.join(home, '.vscode-insiders', 'extensions'),
@@ -100,6 +139,11 @@ function fromEditorExtensions(): string | null {
 		path.join(home, '.cursor', 'extensions'),
 		path.join(home, '.cursor-server', 'extensions'),
 		path.join(home, '.windsurf', 'extensions'),
+		path.join(home, '.windsurf-server', 'extensions'),
+		path.join(home, '.vscodium', 'extensions'),
+		path.join(home, '.code-oss', 'extensions'),
+		path.join(home, '.possum', 'extensions'),
+		path.join(home, '.trae', 'extensions'),
 	];
 	const found: string[] = [];
 	for (const root of roots) {
@@ -132,9 +176,8 @@ function fromEditorExtensions(): string | null {
 			}
 		}
 	}
-	// Newest extension version sorts last lexically for the shared `openai.chatgpt-<semver>` prefix.
-	found.sort();
-	return found.length > 0 ? found[found.length - 1] : null;
+	found.sort(compareSemverPaths);
+	return found.reverse();
 }
 
 let cachedBinary: { value: string | null; at: number } | null = null;
@@ -148,15 +191,16 @@ export function resolveCodexBinary(override?: string): string | null {
 	if (cachedBinary && Date.now() - cachedBinary.at < BINARY_CACHE_MS) {
 		return cachedBinary.value;
 	}
-	const value =
-		fromPath() ??
-		fromEditorExtensions() ??
-		[path.join(codexHome(), 'bin', `codex${EXE}`), `/usr/local/bin/codex${EXE}`].find((p) =>
-			fs.existsSync(p),
-		) ??
-		null;
-	cachedBinary = { value, at: Date.now() };
-	return value;
+	const candidates = [
+		...fromPathCandidates(),
+		...fromEditorExtensions(),
+		path.join(codexHome(), 'bin', `codex${EXE}`),
+		`/usr/local/bin/codex${EXE}`,
+	].filter((p, idx, arr) => Boolean(p) && arr.indexOf(p) === idx && fs.existsSync(p));
+
+	const runnable = candidates.find((p) => isRunnableCodexBinary(p)) ?? candidates[0] ?? null;
+	cachedBinary = { value: runnable, at: Date.now() };
+	return runnable;
 }
 
 type PendingMap = Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>;
@@ -183,6 +227,11 @@ function callCodex(binary: string, extensionVersion: string): Promise<[RateLimit
 			}
 			settled = true;
 			clearTimeout(timer);
+			try {
+				child.stdin.end();
+			} catch {
+				/* ignore */
+			}
 			child.kill();
 			if (err) {
 				reject(err);
@@ -196,6 +245,9 @@ function callCodex(binary: string, extensionVersion: string): Promise<[RateLimit
 			RPC_TIMEOUT_MS,
 		);
 
+		child.stdin.on('error', () => {
+			/* Ignore EPIPE when child closes stdin before or during write */
+		});
 		child.on('error', (err) =>
 			finish(new Error(`Could not start codex app-server: ${err.message}`)),
 		);
@@ -282,7 +334,7 @@ function callCodex(binary: string, extensionVersion: string): Promise<[RateLimit
 	});
 }
 
-function formatTokens(n: number): string {
+export function formatTokens(n: number): string {
 	if (n >= 1e9) {
 		return `${(n / 1e9).toFixed(2)}B`;
 	}
@@ -295,7 +347,7 @@ function formatTokens(n: number): string {
 	return `${n}`;
 }
 
-function toWindow(
+export function toCodexWindow(
 	raw: RateLimitWindow | null,
 	keyPrefix: string,
 	fallbackLabel: string,
@@ -348,8 +400,8 @@ export class CodexProvider implements UsageProvider {
 		const snap = limits.rateLimits ?? ({} as RateLimitSnapshot);
 
 		const windows: QuotaWindow[] = [];
-		const primary = toWindow(snap.primary, 'primary', 'Primary');
-		const secondary = toWindow(snap.secondary, 'secondary', 'Secondary');
+		const primary = toCodexWindow(snap.primary, 'primary', 'Primary');
+		const secondary = toCodexWindow(snap.secondary, 'secondary', 'Secondary');
 		if (primary) {
 			windows.push(primary);
 		}
@@ -364,7 +416,7 @@ export class CodexProvider implements UsageProvider {
 			if (limitId === mainId || !bucket) {
 				continue;
 			}
-			const extra = toWindow(bucket.primary, `${limitId}-primary`, limitId, true);
+			const extra = toCodexWindow(bucket.primary, `${limitId}-primary`, limitId, true);
 			if (extra) {
 				windows.push({ ...extra, label: `${bucket.limitName ?? limitId}` });
 			}
@@ -419,9 +471,12 @@ export class CodexProvider implements UsageProvider {
 		return {
 			id: this.id,
 			label: this.label,
-			windows,
+			windows: windows.map((w) => ({ ...w, confidence: 'verified' as const })),
 			stats,
-			plan: snap.planType ?? null,
+			plan: snap.planType
+				? snap.planType.charAt(0).toUpperCase() + snap.planType.slice(1)
+				: null,
+			quotaStatus: windows.length > 0 ? 'verified' : 'unknown',
 			tokens: lifetimeTokens,
 			fetchedAt: new Date(),
 		};

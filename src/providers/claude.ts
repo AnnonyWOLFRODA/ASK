@@ -39,17 +39,32 @@ function readTokenFromKeychain(): string | null {
 	}
 }
 
-function readAccessToken(): string | null {
+interface ClaudeAuth {
+	token: string;
+	subscriptionType?: string | null;
+	rateLimitTier?: string | null;
+}
+
+function readClaudeAuth(): ClaudeAuth | null {
 	try {
 		const creds = JSON.parse(fs.readFileSync(credentialsPath(), 'utf-8'));
 		const token = creds.claudeAiOauth?.accessToken ?? null;
 		if (token) {
-			return token;
+			return {
+				token,
+				subscriptionType: creds.claudeAiOauth?.subscriptionType ?? null,
+				rateLimitTier: creds.claudeAiOauth?.rateLimitTier ?? null,
+			};
 		}
 	} catch {
 		/* fall through to the keychain */
 	}
-	return readTokenFromKeychain();
+	const keychainToken = readTokenFromKeychain();
+	return keychainToken ? { token: keychainToken } : null;
+}
+
+function readAccessToken(): string | null {
+	return readClaudeAuth()?.token ?? null;
 }
 
 function httpsGet(url: string, headers: Record<string, string>): Promise<string> {
@@ -70,7 +85,7 @@ function httpsGet(url: string, headers: Record<string, string>): Promise<string>
 	});
 }
 
-function toWindow(
+export function toClaudeWindow(
 	raw: RawBucket | undefined,
 	key: string,
 	label: string,
@@ -105,7 +120,8 @@ export class ClaudeProvider implements UsageProvider {
 	}
 
 	async fetch(): Promise<ProviderSnapshot> {
-		const token = readAccessToken();
+		const auth = readClaudeAuth();
+		const token = auth?.token;
 		if (!token) {
 			const macNote =
 				process.platform === 'darwin' ? ' and macOS Keychain (Claude Code-credentials)' : '';
@@ -131,33 +147,57 @@ export class ClaudeProvider implements UsageProvider {
 		}
 
 		const windows = [
-			toWindow(raw.five_hour, '5h', '5-Hour', 'short'),
-			toWindow(raw.seven_day, '7d', '7-Day', 'long'),
-			toWindow(raw.seven_day_sonnet, '7d-sonnet', '7-Day Sonnet', 'long', true),
-			toWindow(raw.seven_day_opus, '7d-opus', '7-Day Opus', 'long', true),
-			toWindow(raw.seven_day_oauth_apps, '7d-apps', '7-Day OAuth Apps', 'long', true),
+			toClaudeWindow(raw.five_hour, '5h', '5-Hour', 'short'),
+			toClaudeWindow(raw.seven_day, '7d', '7-Day', 'long'),
+			toClaudeWindow(raw.seven_day_sonnet, '7d-sonnet', '7-Day Sonnet', 'long', true),
+			toClaudeWindow(raw.seven_day_opus, '7d-opus', '7-Day Opus', 'long', true),
+			toClaudeWindow(raw.seven_day_oauth_apps, '7d-apps', '7-Day OAuth Apps', 'long', true),
 		].filter((w): w is QuotaWindow => w !== null);
 
 		const stats = [];
+		if (auth.rateLimitTier) {
+			stats.push({ label: 'Tier', value: String(auth.rateLimitTier) });
+		}
 		const extra = raw.extra_usage;
 		if (extra?.is_enabled) {
-			const used = extra.used_credits !== null ? `$${(extra.used_credits / 100).toFixed(2)}` : 'N/A';
+			const sym = extra.currency === 'EUR' ? '€' : extra.currency === 'GBP' ? '£' : '$';
+			const used = extra.used_credits !== null ? `${sym}${(extra.used_credits / 100).toFixed(2)}` : 'N/A';
 			const limit =
-				extra.monthly_limit !== null ? ` / $${(extra.monthly_limit / 100).toFixed(2)}` : '';
+				extra.monthly_limit !== null ? ` / ${sym}${(extra.monthly_limit / 100).toFixed(2)}` : '';
 			stats.push({ label: 'Extra usage', value: `${used}${limit}` });
 		}
+
+		const sections = [];
+		if (Array.isArray(raw.seven_day_breakdown?.rows)) {
+			const breakdownRows = (raw.seven_day_breakdown.rows as Array<{ display_name?: string; key?: string; percent?: number }>)
+				.filter((r) => typeof r.percent === 'number' && r.percent > 0)
+				.map((r) => ({
+					label: r.display_name || r.key || 'Usage',
+					value: `${r.percent}%`,
+				}));
+			if (breakdownRows.length > 0) {
+				sections.push({ title: '7-Day breakdown', rows: breakdownRows });
+			}
+		}
+
+		const plan = auth.subscriptionType
+			? auth.subscriptionType.charAt(0).toUpperCase() + auth.subscriptionType.slice(1)
+			: null;
 
 		return {
 			id: this.id,
 			label: this.label,
-			windows,
+			windows: windows.map((w) => ({ ...w, confidence: 'verified' as const })),
 			stats,
+			sections: sections.length > 0 ? sections : undefined,
+			plan,
+			quotaStatus: 'verified',
 			fetchedAt: new Date(),
 		};
 	}
 }
 
-function explainClaudeError(err: unknown): string {
+export function explainClaudeError(err: unknown): string {
 	const msg = err instanceof Error ? err.message : String(err);
 	if (msg.includes('HTTP 401')) {
 		return 'HTTP 401 — Unauthorized: your session token has expired or is invalid. Fix: start a new Claude Code session, then run "Usage: Refresh". If that fails, log out and back in to Claude Code.';

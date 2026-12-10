@@ -5,17 +5,25 @@
  * shape so the status bar and the panel never special-case a provider.
  */
 
-export type ProviderId = 'claude' | 'codex' | 'routatic';
+export type ProviderId = 'claude' | 'codex' | 'routatic' | 'copilot' | 'direct';
 
 /** `short` = rolling window of a day or less, `long` = weekly/monthly. */
 export type WindowScope = 'short' | 'long';
+
+/**
+ * Honesty tier for quota figures:
+ * - `verified`: directly returned by an authoritative provider/CLI endpoint
+ * - `estimated`: locally computed from logged usage against a user-defined budget
+ * - `unknown`: provider is detected/active but does not expose a measurable quota
+ */
+export type QuotaConfidence = 'verified' | 'estimated' | 'unknown';
 
 export interface QuotaWindow {
 	/** Stable key, unique within a provider (`5h`, `7d`, `weekly`, `opus`...). */
 	key: string;
 	label: string;
 	scope: WindowScope;
-	/** 0-100. */
+	/** 0-100 (meaningless when `confidence === 'unknown'`). */
 	percent: number;
 	/** Null when the backend does not tell us when it rolls over. */
 	resetsAt: Date | null;
@@ -23,6 +31,14 @@ export interface QuotaWindow {
 	detail?: string;
 	/** Extra windows are shown in the panel but never drive the status bar. */
 	secondary?: boolean;
+	/** Provenance/certainty of this quota figure (defaults to `verified`). */
+	confidence?: QuotaConfidence;
+	/** Estimated consumption rate in percentage points per hour. */
+	burnRatePerHour?: number | null;
+	/** Predicted timestamp when utilization hits 100% at the current burn rate. */
+	estimatedExhaustionAt?: Date | null;
+	/** True when the predicted exhaustion occurs before `resetsAt`. */
+	willExhaustBeforeReset?: boolean;
 }
 
 export interface StatRow {
@@ -44,6 +60,8 @@ export interface ProviderSnapshot {
 	sections?: DetailSection[];
 	/** Subscription tier when the backend reports one. */
 	plan?: string | null;
+	/** Overall certainty of the quota telemetry in this snapshot. */
+	quotaStatus?: QuotaConfidence;
 	requests?: number;
 	tokens?: number;
 	fetchedAt: Date;
@@ -71,19 +89,20 @@ export function selectWindow(
 	preference: 'short' | 'long' | 'max',
 ): QuotaWindow | null {
 	const usable = windows.filter((w) => !w.secondary);
-	if (usable.length === 0) {
+	const pool = usable.length > 0 ? usable : windows;
+	if (pool.length === 0) {
 		return null;
 	}
-	const short = usable.filter((w) => w.scope === 'short').sort((a, b) => b.percent - a.percent)[0];
-	const long = usable.filter((w) => w.scope === 'long').sort((a, b) => b.percent - a.percent)[0];
+	const short = pool.filter((w) => w.scope === 'short').sort((a, b) => b.percent - a.percent)[0];
+	const long = pool.filter((w) => w.scope === 'long').sort((a, b) => b.percent - a.percent)[0];
 
 	if (preference === 'short') {
-		return short ?? long ?? usable[0];
+		return short ?? long ?? pool[0];
 	}
 	if (preference === 'long') {
-		return long ?? short ?? usable[0];
+		return long ?? short ?? pool[0];
 	}
-	return usable.reduce((best, w) => (w.percent > best.percent ? w : best), usable[0]);
+	return pool.reduce((best, w) => (w.percent > best.percent ? w : best), pool[0]);
 }
 
 export function labelForWindowMinutes(mins: number | null): { label: string; scope: WindowScope } {
