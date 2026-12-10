@@ -1,0 +1,1377 @@
+import * as http from 'http';
+import * as path from 'path';
+import { EventEmitter } from 'events';
+import { randomBytes, timingSafeEqual } from 'crypto';
+import { KanbanSyncHub } from '../kanban/hub';
+import type { KanbanStatus } from '../kanban/types';
+import { McpServer, type JsonRpcRequest } from '../mcp/server';
+import { getDefaultMappings, MODEL_PRICING } from '../providers/routatic';
+import { selectWindow, type ProviderId } from '../providers/types';
+import { buildCombined, ProviderRegistry, type CombinedState } from '../registry';
+import { AgentCoordinator } from './agentCoordinator';
+import { loadCoreConfig, type CoreConfig } from './config';
+import { loadKitCatalog, syncKitProfile } from './kitManager';
+import { LocalLlmBridge } from './localLlmBridge';
+import { SessionLockEngine } from './lockEngine';
+import { NotificationHub } from './notificationHub';
+import { MissionOrchestrator, type CreateMissionInput } from './orchestrator';
+import { PeerMessageBus } from './peerBus';
+import {
+	globalPolicyConfigPath,
+	loadEffectivePolicy,
+	projectPolicyConfigPath,
+	savePolicyConfig,
+	validatePolicyConfig,
+	type ModelAssignment,
+	type PartialAskPolicyConfig,
+} from './policyConfig';
+import { QuotaPredictor } from './predictor';
+import { discoverAvailableModels, ProjectGraphStore } from './projectGraph';
+import { StateStore, type QuotaAlertLatch } from './stateStore';
+
+export interface CocrutvCoreOptions {
+	version?: string;
+	dbPath?: string;
+	getConfig?: () => CoreConfig;
+	getModelMappings?: () => CombinedState['modelMappings'];
+	copilotTokenResolver?: () => Promise<string | null> | string | null;
+}
+
+export class CocrutvCore extends EventEmitter {
+	readonly version: string;
+	readonly store: StateStore;
+	readonly predictor: QuotaPredictor;
+	readonly registry: ProviderRegistry;
+	readonly locks: SessionLockEngine;
+	readonly agents: AgentCoordinator;
+	readonly graph: ProjectGraphStore;
+	readonly llmBridge: LocalLlmBridge;
+	readonly notifications: NotificationHub;
+	readonly kanban: KanbanSyncHub;
+	readonly peers: PeerMessageBus;
+	readonly orchestrator: MissionOrchestrator;
+	readonly mcp: McpServer;
+	readonly getConfig: () => CoreConfig;
+	private readonly getModelMappings: () => CombinedState['modelMappings'];
+
+	constructor(options: CocrutvCoreOptions = {}) {
+		super();
+		this.version = options.version ?? '4.0.0';
+		this.getConfig = options.getConfig ?? (() => loadCoreConfig());
+		this.getModelMappings = options.getModelMappings ?? (() => getDefaultMappings());
+
+		this.store = new StateStore(options.dbPath);
+		this.predictor = new QuotaPredictor(this.store);
+		this.registry = new ProviderRegistry(this.version, {
+			getConfig: this.getConfig,
+			copilotTokenResolver: options.copilotTokenResolver,
+			predictor: this.predictor,
+			store: this.store,
+		});
+		this.notifications = new NotificationHub(this.getConfig, this.store);
+
+		this.locks = new SessionLockEngine({
+			store: this.store,
+			defaultLeaseMs: this.getConfig().lockLeaseMs,
+			debounceMinMs: this.getConfig().lockDebounceMinMs,
+			debounceMaxMs: this.getConfig().lockDebounceMaxMs,
+			onEvent: (ev) => {
+				this.emit('sse', { event: 'lock_event', data: ev });
+				if (ev.type === 'conflict') {
+					void this.notifications.emit({
+						kind: 'lock_conflict',
+						severity: 'warning',
+						title: 'Lock Collision Prevented',
+						message: `${ev.requesterAgentId} blocked on ${ev.path} (held by ${ev.holder.agentName})`,
+						dedupKey: `lock-conflict:${ev.path}:${ev.requesterAgentId}`,
+						cooldownMs: 30000,
+						payload: { path: ev.path, holder: ev.holder.agentId },
+					});
+				}
+			},
+		});
+
+		this.agents = new AgentCoordinator({
+			store: this.store,
+			lockEngine: this.locks,
+			onEvent: (ev) => {
+				this.emit('sse', { event: 'agent_event', data: ev });
+				if (ev.type === 'approval_requested') {
+					void this.notifications.emit({
+						kind: 'intervention_required',
+						severity: 'critical',
+						title: `Approval Required: ${ev.agent.name}`,
+						message: ev.agent.pendingApproval?.prompt || 'Agent is waiting for user approval',
+						dedupKey: `approval:${ev.agent.id}:${ev.agent.pendingApproval?.id ?? ''}`,
+						cooldownMs: 5000,
+						payload: { agentId: ev.agent.id },
+					});
+				} else if (ev.type === 'agent_completed' && ev.agent.stateConfidence === 'confirmed') {
+					void this.notifications.emit({
+						kind: 'session_completed',
+						severity: 'info',
+						title: `Agent Completed: ${ev.agent.name}`,
+						message: ev.agent.currentTask || 'Session finished',
+						dedupKey: `completed:${ev.agent.id}:${ev.agent.updatedAt}`,
+						cooldownMs: 10000,
+						payload: { agentId: ev.agent.id },
+					});
+				} else if (ev.type === 'agent_error') {
+					void this.notifications.emit({
+						kind: 'session_error',
+						severity: 'error',
+						title: `Agent Attention: ${ev.agent.name}`,
+						message: ev.agent.lastError || `Status changed to ${ev.agent.status}`,
+						dedupKey: `error:${ev.agent.id}:${ev.agent.status}`,
+						cooldownMs: 60000,
+						payload: { agentId: ev.agent.id },
+					});
+				} else if (
+					ev.type === 'concurrent_file_activity' &&
+					ev.activity.activeAgents > 1 &&
+					!ev.activity.holdingLockAgent
+				) {
+					void this.notifications.emit({
+						kind: 'unprotected_file_edit',
+						severity: 'info',
+						title: 'Unprotected File Activity Observed',
+						message: `File modified (${path.basename(ev.activity.filePath)}) while ${ev.activity.activeAgents} agent sessions exist in workspace.`,
+						dedupKey: `concurrent:${ev.activity.workspace}`,
+						cooldownMs: 60000,
+						payload: {
+							path: ev.activity.filePath,
+							workspace: ev.activity.workspace,
+							activeAgents: ev.activity.activeAgents,
+						},
+					});
+				}
+			},
+		});
+
+		this.graph = new ProjectGraphStore(this.store);
+		this.llmBridge = new LocalLlmBridge(
+			() => this.getConfig().ollamaUrl,
+			() => this.getConfig().ollamaModel,
+		);
+		this.kanban = new KanbanSyncHub(this.getConfig, this.graph);
+		this.peers = new PeerMessageBus(this.store, (ev) => {
+			this.emit('sse', { event: ev.type, data: ev.data });
+		});
+		this.orchestrator = new MissionOrchestrator({
+			store: this.store,
+			lockEngine: this.locks,
+			agents: this.agents,
+			graph: this.graph,
+			llmBridge: this.llmBridge,
+			peers: this.peers,
+			getProviderQuotaPercent: () => {
+				const out: Record<string, number | null> = {};
+				for (const p of this.getCombinedState().providers) {
+					if (!p.active || !p.snapshot) {
+						continue;
+					}
+					const measurable = p.snapshot.windows.filter((w) => w.confidence !== 'unknown');
+					const w = selectWindow(measurable, 'max');
+					const mappedProvider =
+						p.id === 'claude'
+							? 'anthropic'
+							: p.id === 'codex'
+								? 'openai'
+								: p.id === 'routatic'
+									? 'opencode'
+									: p.id;
+					out[mappedProvider] = w ? w.percent : null;
+				}
+				return out;
+			},
+			onEvent: (ev) => {
+				this.emit('sse', { event: ev.type, data: ev });
+				if (ev.type === 'approval_requested') {
+					void this.notifications.emit({
+						kind: 'intervention_required',
+						severity: 'critical',
+						title: ev.approval.title,
+						message: ev.approval.prompt,
+						dedupKey: `mission-approval:${ev.approval.id}`,
+						cooldownMs: 5000,
+						payload: {
+							approvalId: ev.approval.id,
+							missionId: ev.approval.missionId,
+							taskId: ev.approval.taskId,
+						},
+					});
+				} else if (ev.type === 'mission_completed') {
+					void this.notifications.emit({
+						kind: 'session_completed',
+						severity: 'info',
+						title: `Mission Completed: ${ev.mission.title}`,
+						message: `Stage: ${ev.mission.stage} (${ev.mission.tasks.length} task(s))`,
+						dedupKey: `mission-done:${ev.mission.id}`,
+						cooldownMs: 10000,
+						payload: { missionId: ev.mission.id },
+					});
+				}
+			},
+		});
+		this.mcp = new McpServer(this);
+
+		// Hydrate cached provider snapshots for standalone CLI/MCP processes when registry is cold
+		this.hydrateCachedSnapshotsFromStore();
+
+		this.notifications.addSink((n) => {
+			this.emit('sse', { event: 'notification', data: n });
+		});
+	}
+
+	private hydrateCachedSnapshotsFromStore(): void {
+		const raw = this.store.getMeta('latest_provider_snapshots');
+		if (!raw) {
+			return;
+		}
+		try {
+			const parsed = JSON.parse(raw) as Record<
+				string,
+				{ snapshot: import('../providers/types').ProviderSnapshot | null; error: string | null }
+			>;
+			for (const [id, entry] of Object.entries(parsed)) {
+				if (entry.snapshot) {
+					entry.snapshot.fetchedAt = new Date(entry.snapshot.fetchedAt);
+					for (const w of entry.snapshot.windows ?? []) {
+						w.resetsAt = w.resetsAt ? new Date(w.resetsAt) : null;
+						if (w.estimatedExhaustionAt) {
+							w.estimatedExhaustionAt = new Date(w.estimatedExhaustionAt);
+						}
+					}
+				}
+				this.registry.restoreSnapshot(id as ProviderId, entry.snapshot, entry.error);
+			}
+		} catch {
+			/* ignore stale cache */
+		}
+	}
+
+	getCombinedState(): CombinedState {
+		return buildCombined(this.registry, this.getModelMappings(), this.getConfig());
+	}
+
+	async refresh(options: { scanAgents?: boolean; syncKanban?: boolean } = {}): Promise<boolean> {
+		const anyError = await this.registry.refresh();
+		try {
+			this.store.setMeta(
+				'latest_provider_snapshots',
+				JSON.stringify(this.registry.snapshotsForCache()),
+			);
+		} catch {
+			/* ignore cache write failures */
+		}
+		await this.evaluateQuotaAlerts();
+
+		if (options.scanAgents !== false) {
+			await this.agents.discoverLocalAgents(this.getConfig().workspaceRoot).catch(() => {});
+		}
+		if (options.syncKanban !== false) {
+			await this.kanban.syncAll().catch(() => {});
+		}
+
+		const full = this.getFullStatus();
+		this.emit('sse', { event: 'status_updated', data: full });
+		return anyError;
+	}
+
+	private async handleQuotaThresholdTier(params: {
+		latchKey: string;
+		cycleKey: string;
+		state: QuotaAlertLatch['state'];
+		flagField: 'exhaustedAlerted' | 'criticalAlerted' | 'warningAlerted' | 'forecastAlerted';
+		alreadyAlerted: boolean;
+		recovered: boolean;
+		flags: Pick<QuotaAlertLatch, 'exhaustedAlerted' | 'criticalAlerted' | 'warningAlerted' | 'forecastAlerted'>;
+		percent: number;
+		resetsAtMs: number | null;
+		now: number;
+		emitInput: {
+			kind: 'quota_exhausted' | 'quota_critical' | 'quota_warning' | 'predictive_exhaustion';
+			severity: 'critical' | 'error' | 'warning';
+			title: string;
+			message: string;
+			dedupKey: string;
+			payload: Record<string, unknown>;
+		};
+	}): Promise<boolean> {
+		const {
+			latchKey,
+			cycleKey,
+			state,
+			flagField,
+			alreadyAlerted,
+			recovered,
+			flags,
+			percent,
+			resetsAtMs,
+			now,
+			emitInput,
+		} = params;
+		const nextLatch: QuotaAlertLatch = {
+			key: latchKey,
+			cycleKey,
+			state,
+			exhaustedAlerted: Boolean(flags.exhaustedAlerted),
+			criticalAlerted: Boolean(flags.criticalAlerted),
+			warningAlerted: Boolean(flags.warningAlerted),
+			forecastAlerted: Boolean(flags.forecastAlerted),
+			lastPercent: percent,
+			resetsAtMs,
+			updatedAt: now,
+		};
+		if (!alreadyAlerted) {
+			if (this.store.tryClaimQuotaCycleAlert(latchKey, flagField, nextLatch, recovered)) {
+				await this.notifications.emit(
+					{
+						...emitInput,
+						cooldownMs: 0,
+					},
+					now,
+				);
+				return true;
+			}
+			return false;
+		}
+		this.store.setQuotaAlertLatch(nextLatch);
+		return false;
+	}
+
+	async evaluateQuotaAlerts(now = Date.now()): Promise<void> {
+		const cfg = this.getConfig();
+		const combined = this.getCombinedState();
+		for (const p of combined.providers) {
+			if (!p.active || !p.snapshot) {
+				continue;
+			}
+			const accountKey = (p.snapshot.plan || 'default').toLowerCase().replace(/[^a-z0-9_-]/g, '_');
+			const windows = p.snapshot.windows.filter((win) => !win.secondary);
+			const targetWindows = windows.length > 0 ? windows : p.snapshot.windows.slice(0, 1);
+
+			for (const w of targetWindows) {
+				const latchKey = `${p.id}:${accountKey}:${w.key}`;
+				const resetsAtMs = w.resetsAt && !Number.isNaN(w.resetsAt.getTime()) ? w.resetsAt.getTime() : null;
+				// Quantize resetsAt to 10-minute buckets so API countdown jitter does not reset the latch.
+				const cycleKey = resetsAtMs ? String(Math.round(resetsAtMs / 600_000)) : 'rolling';
+				const existing = this.store.getQuotaAlertLatch(latchKey);
+
+				const exhaustedRecovered = Boolean(
+					existing &&
+						(w.percent < cfg.errorThreshold || (existing.cycleKey !== cycleKey && w.percent < 100)),
+				);
+				const criticalRecovered = Boolean(
+					existing &&
+						(w.percent < cfg.warningThreshold ||
+							(existing.cycleKey !== cycleKey && w.percent < cfg.errorThreshold)),
+				);
+				const warningRecovered = Boolean(
+					existing &&
+						(w.percent < Math.max(0, cfg.warningThreshold - 5) ||
+							(existing.cycleKey !== cycleKey && w.percent < cfg.warningThreshold)),
+				);
+				const forecastRecovered = Boolean(
+					existing && (!w.willExhaustBeforeReset || exhaustedRecovered || existing.cycleKey !== cycleKey),
+				);
+
+				let exhaustedAlerted = existing ? (exhaustedRecovered ? false : existing.exhaustedAlerted) : false;
+				let criticalAlerted = existing ? (criticalRecovered ? false : existing.criticalAlerted) : false;
+				let warningAlerted = existing ? (warningRecovered ? false : Boolean(existing.warningAlerted)) : false;
+				let forecastAlerted = existing ? (forecastRecovered ? false : existing.forecastAlerted) : false;
+
+				const currentState: QuotaAlertLatch['state'] =
+					w.percent >= 100
+						? 'exhausted'
+						: w.percent >= cfg.errorThreshold
+							? 'critical'
+							: w.percent >= cfg.warningThreshold
+								? 'warning'
+								: 'normal';
+
+				if (w.percent >= 100) {
+					const effectiveCycle = exhaustedAlerted && existing?.cycleKey ? existing.cycleKey : cycleKey;
+					await this.handleQuotaThresholdTier({
+						latchKey,
+						cycleKey: effectiveCycle,
+						state: 'exhausted',
+						flagField: 'exhaustedAlerted',
+						alreadyAlerted: exhaustedAlerted,
+						recovered: exhaustedRecovered,
+						flags: { exhaustedAlerted: true, criticalAlerted: true, warningAlerted: true, forecastAlerted },
+						percent: w.percent,
+						resetsAtMs: resetsAtMs ?? existing?.resetsAtMs ?? null,
+						now,
+						emitInput: {
+							kind: 'quota_exhausted',
+							severity: 'critical',
+							title: `${p.label} Quota Exhausted`,
+							message: `${w.label} reached ${w.percent.toFixed(1)}% utilization.`,
+							dedupKey: `quota-exhausted:${latchKey}:${effectiveCycle}`,
+							payload: { providerId: p.id, account: accountKey, windowKey: w.key, percent: w.percent, cycleKey: effectiveCycle },
+						},
+					});
+					exhaustedAlerted = true;
+					criticalAlerted = true;
+					warningAlerted = true;
+				} else if (w.percent >= cfg.errorThreshold) {
+					await this.handleQuotaThresholdTier({
+						latchKey,
+						cycleKey,
+						state: 'critical',
+						flagField: 'criticalAlerted',
+						alreadyAlerted: criticalAlerted,
+						recovered: criticalRecovered,
+						flags: { exhaustedAlerted, criticalAlerted: true, warningAlerted: true, forecastAlerted },
+						percent: w.percent,
+						resetsAtMs,
+						now,
+						emitInput: {
+							kind: 'quota_critical',
+							severity: 'error',
+							title: `${p.label} High Quota (${w.percent.toFixed(0)}%)`,
+							message: `${w.label} crossed error threshold (${cfg.errorThreshold}%).`,
+							dedupKey: `quota-error:${latchKey}:${cycleKey}`,
+							payload: { providerId: p.id, account: accountKey, windowKey: w.key, percent: w.percent, cycleKey },
+						},
+					});
+					criticalAlerted = true;
+					warningAlerted = true;
+				} else if (w.percent >= cfg.warningThreshold) {
+					await this.handleQuotaThresholdTier({
+						latchKey,
+						cycleKey,
+						state: 'warning',
+						flagField: 'warningAlerted',
+						alreadyAlerted: warningAlerted,
+						recovered: warningRecovered,
+						flags: { exhaustedAlerted, criticalAlerted, warningAlerted: true, forecastAlerted },
+						percent: w.percent,
+						resetsAtMs,
+						now,
+						emitInput: {
+							kind: 'quota_warning',
+							severity: 'warning',
+							title: `${p.label} Quota Warning (${w.percent.toFixed(0)}%)`,
+							message: `${w.label} crossed warning threshold (${cfg.warningThreshold}%).`,
+							dedupKey: `quota-warn:${latchKey}:${cycleKey}`,
+							payload: { providerId: p.id, account: accountKey, windowKey: w.key, percent: w.percent, cycleKey },
+						},
+					});
+					warningAlerted = true;
+				} else if (
+					!existing ||
+					existing.exhaustedAlerted !== exhaustedAlerted ||
+					existing.criticalAlerted !== criticalAlerted ||
+					existing.warningAlerted !== warningAlerted ||
+					existing.forecastAlerted !== forecastAlerted ||
+					existing.state !== currentState ||
+					existing.cycleKey !== cycleKey
+				) {
+					this.store.setQuotaAlertLatch({
+						key: latchKey,
+						cycleKey,
+						state: currentState,
+						exhaustedAlerted,
+						criticalAlerted,
+						warningAlerted,
+						forecastAlerted,
+						lastPercent: w.percent,
+						resetsAtMs,
+						updatedAt: now,
+					});
+				}
+
+				if (w.willExhaustBeforeReset && w.estimatedExhaustionAt && w.percent < 100 && !forecastAlerted) {
+					await this.handleQuotaThresholdTier({
+						latchKey,
+						cycleKey,
+						state: currentState,
+						flagField: 'forecastAlerted',
+						alreadyAlerted: forecastAlerted,
+						recovered: forecastRecovered,
+						flags: { exhaustedAlerted, criticalAlerted, warningAlerted, forecastAlerted: true },
+						percent: w.percent,
+						resetsAtMs,
+						now,
+						emitInput: {
+							kind: 'predictive_exhaustion',
+							severity: 'warning',
+							title: `${p.label} Exhaustion Forecast`,
+							message: `At ${w.burnRatePerHour ?? 0}%/h, ${w.label} will exhaust around ${w.estimatedExhaustionAt.toLocaleTimeString()} before reset.`,
+							dedupKey: `quota-predict:${latchKey}:${cycleKey}`,
+							payload: {
+								providerId: p.id,
+								windowKey: w.key,
+								estimatedExhaustionAt: w.estimatedExhaustionAt.toISOString(),
+							},
+						},
+					});
+				}
+			}
+		}
+	}
+
+	getFullStatus() {
+		const combined = this.getCombinedState();
+		const activeAgents = this.agents.listAgents(true);
+		const activeLocks = this.locks.listActiveLocks();
+		const kanbanTasks = this.kanban.getCachedTasks();
+		const kanbanConnectors = this.kanban.getConnectorStatus();
+		const notifications = this.notifications.list(80);
+		const discoveredModels = discoverAvailableModels({
+			providerStates: combined.providers,
+			configuredMappings: combined.modelMappings,
+			catalogModelIds: Object.keys(MODEL_PRICING),
+		});
+		const graphSummary = this.graph.getSummary(combined.providers, activeAgents, discoveredModels);
+		const cfg = this.getConfig();
+		const policy = loadEffectivePolicy({ workspaceRoot: cfg.workspaceRoot });
+		const missions = this.orchestrator.listMissions(40);
+		const approvals = this.orchestrator.listApprovals(undefined, 50);
+		const peers = this.peers.listPeers();
+		let profiles: string[] = [];
+		try {
+			profiles = Object.keys(loadKitCatalog(policy.externalKitPackPath || undefined, this.version).profiles);
+		} catch {
+			profiles = ['minimal', 'standard', 'orchestration', 'review'];
+		}
+
+		return {
+			version: this.version,
+			timestamp: new Date().toISOString(),
+			workspaceRoot: cfg.workspaceRoot,
+			thresholds: {
+				warning: cfg.warningThreshold,
+				error: cfg.errorThreshold,
+			},
+			providers: combined.providers,
+			aggregate: combined.aggregate,
+			cumulativeTokens: combined.cumulativeTokens,
+			cumulativeRequests: combined.cumulativeRequests,
+			modelMappings: combined.modelMappings,
+			fetchedAt: combined.fetchedAt,
+			locks: activeLocks,
+			agents: activeAgents,
+			missions,
+			approvals,
+			peers,
+			policy,
+			profiles,
+			kanban: {
+				tasks: kanbanTasks,
+				connectors: kanbanConnectors,
+			},
+			graph: graphSummary,
+			notifications,
+		};
+	}
+
+	dispose(): void {
+		this.agents.dispose();
+		this.store.close();
+		this.removeAllListeners();
+	}
+}
+
+export interface DaemonServerOptions {
+	host?: string;
+	port?: number;
+	token?: string;
+}
+
+export class CocrutvDaemonServer {
+	private server: http.Server | null = null;
+	private sseClients = new Set<http.ServerResponse>();
+	private boundPort = 0;
+	private autoGeneratedToken = '';
+	private sseHandler: ((payload: { event: string; data: unknown }) => void) | null = null;
+	private syncPollTimer: NodeJS.Timeout | null = null;
+	private keepAliveTimer: NodeJS.Timeout | null = null;
+	private lastDataVersion = 0;
+	private knownNotifIds = new Set<string>();
+
+	constructor(
+		private readonly core: CocrutvCore,
+		private readonly options: DaemonServerOptions = {},
+	) {}
+
+	getPort(): number {
+		return this.boundPort;
+	}
+
+	getUrl(): string {
+		const host = this.options.host ?? this.core.getConfig().daemonHost ?? '127.0.0.1';
+		return `http://${host}:${this.boundPort}`;
+	}
+
+	getAuthToken(): string {
+		return this.getEffectiveToken();
+	}
+
+	private getEffectiveToken(): string {
+		return (
+			(this.options.token ?? this.core.getConfig().daemonToken ?? '').trim() ||
+			this.autoGeneratedToken
+		);
+	}
+
+	private isLoopbackSocket(req: http.IncomingMessage): boolean {
+		const remote = (req.socket?.remoteAddress || '').trim();
+		return remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
+	}
+
+	private isLoopbackHostHeader(hostHeader: string | undefined): boolean {
+		if (!hostHeader) {
+			return false;
+		}
+		const raw = hostHeader.trim().toLowerCase();
+		let hostname = raw;
+		if (raw.startsWith('[')) {
+			const endIdx = raw.indexOf(']');
+			hostname = endIdx > 0 ? raw.slice(0, endIdx + 1) : raw;
+		} else {
+			const colonIdx = raw.indexOf(':');
+			hostname = colonIdx > 0 ? raw.slice(0, colonIdx) : raw;
+		}
+		return (
+			hostname === 'localhost' ||
+			hostname === '127.0.0.1' ||
+			hostname === '[::1]' ||
+			hostname === '::1' ||
+			hostname === '10.0.2.2'
+		);
+	}
+
+	private isAuthorized(req: http.IncomingMessage): boolean {
+		const token = this.getEffectiveToken();
+		if (!token) {
+			return this.isLoopbackSocket(req);
+		}
+		const auth = req.headers.authorization || '';
+		let candidate = '';
+		if (auth.startsWith('Bearer ')) {
+			candidate = auth.slice(7);
+		} else if (req.method !== 'POST') {
+			const url = new URL(req.url || '/', 'http://localhost');
+			candidate = url.searchParams.get('token') ?? '';
+		}
+		const expectedBuf = Buffer.from(token, 'utf-8');
+		const candidateBuf = Buffer.from(candidate, 'utf-8');
+		if (expectedBuf.length !== candidateBuf.length) {
+			return false;
+		}
+		return timingSafeEqual(expectedBuf, candidateBuf);
+	}
+
+	private isAllowedCorsOrigin(origin: string | undefined): origin is string {
+		return Boolean(origin && origin.startsWith('vscode-webview://'));
+	}
+
+	private sendJson(res: http.ServerResponse, status: number, data: unknown, origin?: string): void {
+		const body = JSON.stringify(data);
+		const headers: Record<string, string> = {
+			'Content-Type': 'application/json; charset=utf-8',
+		};
+		if (this.isAllowedCorsOrigin(origin)) {
+			headers['Access-Control-Allow-Origin'] = origin;
+			headers['Access-Control-Allow-Headers'] = 'Content-Type, Authorization';
+			headers['Access-Control-Allow-Methods'] = 'GET, POST, OPTIONS';
+		}
+		res.writeHead(status, headers);
+		res.end(body);
+	}
+
+	private readBody(req: http.IncomingMessage): Promise<Record<string, unknown>> {
+		return new Promise((resolve, reject) => {
+			let raw = '';
+			req.on('data', (chunk) => {
+				raw += chunk.toString();
+				if (raw.length > 2 * 1024 * 1024) {
+					reject(new Error('Payload too large'));
+				}
+			});
+			req.on('end', () => {
+				if (!raw.trim()) {
+					resolve({});
+					return;
+				}
+				try {
+					resolve(JSON.parse(raw) as Record<string, unknown>);
+				} catch {
+					reject(new Error('Invalid JSON body'));
+				}
+			});
+			req.on('error', reject);
+		});
+	}
+
+	async start(): Promise<number> {
+		if (this.server) {
+			return this.boundPort;
+		}
+
+		const host = this.options.host ?? this.core.getConfig().daemonHost ?? '127.0.0.1';
+		const isLoopback = host === '127.0.0.1' || host === 'localhost' || host === '::1';
+		if (!isLoopback && !this.getEffectiveToken()) {
+			this.autoGeneratedToken = randomBytes(24).toString('hex');
+		}
+
+		this.sseHandler = ({ event, data }) => {
+			const frame = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+			for (const client of this.sseClients) {
+				try {
+					client.write(frame);
+				} catch {
+					this.sseClients.delete(client);
+				}
+			}
+		};
+		this.core.on('sse', this.sseHandler);
+
+		this.lastDataVersion = this.core.store.getDataVersion();
+		this.knownNotifIds = new Set(this.core.notifications.list(100).map((n) => n.id));
+		this.syncPollTimer = setInterval(() => {
+			const currentVersion = this.core.store.getDataVersion();
+			if (currentVersion === this.lastDataVersion) {
+				return;
+			}
+			this.lastDataVersion = currentVersion;
+			const notifs = this.core.notifications.list(50);
+			for (const n of notifs) {
+				if (!this.knownNotifIds.has(n.id)) {
+					this.knownNotifIds.add(n.id);
+					if (!n.acked) {
+						this.core.emit('sse', { event: 'notification', data: n });
+					}
+				}
+			}
+			this.core.emit('sse', { event: 'status_updated', data: this.core.getFullStatus() });
+		}, 1500);
+
+		this.keepAliveTimer = setInterval(() => {
+			for (const client of this.sseClients) {
+				try {
+					client.write(': keepalive\n\n');
+				} catch {
+					this.sseClients.delete(client);
+				}
+			}
+		}, 20000);
+
+		this.server = http.createServer(async (req, res) => {
+			const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+
+			if (req.method === 'OPTIONS') {
+				const optHeaders: Record<string, string> = {};
+				if (this.isAllowedCorsOrigin(origin)) {
+					optHeaders['Access-Control-Allow-Origin'] = origin;
+					optHeaders['Access-Control-Allow-Headers'] = 'Content-Type, Authorization';
+					optHeaders['Access-Control-Allow-Methods'] = 'GET, POST, OPTIONS';
+				}
+				res.writeHead(204, optHeaders);
+				res.end();
+				return;
+			}
+
+			const url = new URL(req.url || '/', 'http://localhost');
+			const pathname = url.pathname;
+
+			const reply = (status: number, data: unknown) => this.sendJson(res, status, data, origin);
+
+			if (pathname === '/api/v1/health') {
+				reply(200, { ok: true, version: this.core.version, timestamp: Date.now() });
+				return;
+			}
+
+			const secFetchSite =
+				typeof req.headers['sec-fetch-site'] === 'string'
+					? req.headers['sec-fetch-site'].toLowerCase()
+					: undefined;
+			const hostHeader = typeof req.headers.host === 'string' ? req.headers.host : undefined;
+
+			// Guard against cross-site browser requests (CSRF / DNS rebinding / null origin)
+			if (
+				(origin && !this.isAllowedCorsOrigin(origin)) ||
+				origin === 'null' ||
+				secFetchSite === 'cross-site' ||
+				(!this.isLoopbackHostHeader(hostHeader) && !this.isAuthorized(req))
+			) {
+				const configuredToken = this.getEffectiveToken();
+				if (!configuredToken || !this.isAuthorized(req)) {
+					reply(403, { error: 'Forbidden origin or Host header' });
+					return;
+				}
+			}
+
+			if (!this.isLoopbackSocket(req) && !this.getEffectiveToken()) {
+				reply(401, { error: 'Unauthorized: remote connections require Bearer token' });
+				return;
+			}
+
+			if (!this.isAuthorized(req)) {
+				reply(401, { error: 'Unauthorized' });
+				return;
+			}
+
+			try {
+				if (req.method === 'GET' && pathname === '/api/v1/events') {
+					const sseHeaders: Record<string, string> = {
+						'Content-Type': 'text/event-stream',
+						'Cache-Control': 'no-cache',
+						Connection: 'keep-alive',
+					};
+					if (this.isAllowedCorsOrigin(origin)) {
+						sseHeaders['Access-Control-Allow-Origin'] = origin;
+					}
+					res.writeHead(200, sseHeaders);
+					res.write(`event: connected\ndata: ${JSON.stringify({ timestamp: Date.now() })}\n\n`);
+					this.sseClients.add(res);
+					req.on('close', () => {
+						this.sseClients.delete(res);
+					});
+					return;
+				}
+
+				if (req.method === 'GET' && pathname === '/api/v1/status') {
+					reply(200, this.core.getFullStatus());
+					return;
+				}
+
+				if (req.method === 'POST' && pathname === '/api/v1/refresh') {
+					const anyError = await this.core.refresh();
+					reply(200, { anyError, status: this.core.getFullStatus() });
+					return;
+				}
+
+				// Agents endpoints
+				if (req.method === 'GET' && pathname === '/api/v1/agents') {
+					reply(200, { agents: this.core.agents.listAgents(true) });
+					return;
+				}
+
+				if (req.method === 'POST' && pathname === '/api/v1/agents/scan') {
+					const agents = await this.core.agents.discoverLocalAgents(this.core.getConfig().workspaceRoot);
+					reply(200, { agents });
+					return;
+				}
+
+				if (req.method === 'POST' && (pathname === '/api/v1/agents/register' || pathname === '/api/v1/agents/status')) {
+					const body = await this.readBody(req);
+					const agent = this.core.agents.registerOrUpdateAgent({
+						id: String(body.id || body.agentId || ''),
+						name: body.name ? String(body.name) : undefined,
+						provider: (body.provider as ProviderId) || undefined,
+						source: 'daemon',
+						workspace: body.workspace ? String(body.workspace) : undefined,
+						status: body.status ? (String(body.status) as never) : undefined,
+						currentTask: body.currentTask ? String(body.currentTask) : undefined,
+						taskId: body.taskId ? String(body.taskId) : undefined,
+						stepProgress: body.stepProgress ? String(body.stepProgress) : undefined,
+						lastError: body.error ? String(body.error) : undefined,
+						tokensUsed: typeof body.tokensUsed === 'number' ? body.tokensUsed : undefined,
+					});
+					reply(200, { agent });
+					return;
+				}
+
+				if (req.method === 'POST' && pathname === '/api/v1/agents/mark-all-read') {
+					const count = this.core.agents.markAllCompletionsRead();
+					reply(200, { ok: true, count });
+					return;
+				}
+
+				const agentActionMatch = pathname.match(/^\/api\/v1\/agents\/([^/]+)\/action$/);
+				if (req.method === 'POST' && agentActionMatch) {
+					const agentId = decodeURIComponent(agentActionMatch[1]);
+					const body = await this.readBody(req);
+					const action = String(body.action || '');
+					if (action === 'approve' || action === 'reject') {
+						const decision = action === 'approve' ? 'approved' : 'rejected';
+						const actionResult = this.core.agents.respondToApproval(agentId, decision);
+						reply(actionResult.updated ? 200 : 409, actionResult);
+						return;
+					}
+					if (action === 'mark_read') {
+						const updated = this.core.agents.markCompletionRead(agentId);
+						reply(200, { ok: true, updated });
+						return;
+					}
+					if (action === 'stop') {
+						reply(200, this.core.agents.stopAgent(agentId));
+						return;
+					}
+					if (action === 'pause') {
+						reply(200, this.core.agents.pauseAgent(agentId));
+						return;
+					}
+					reply(400, { error: `Unknown agent action: ${action}` });
+					return;
+				}
+
+				// Locks endpoints
+				if (req.method === 'GET' && pathname === '/api/v1/locks') {
+					reply(200, { locks: this.core.locks.listActiveLocks() });
+					return;
+				}
+
+				if (req.method === 'POST' && pathname === '/api/v1/locks/acquire') {
+					const body = await this.readBody(req);
+					const result = await this.core.locks.acquireLock({
+						path: String(body.path || ''),
+						agentId: String(body.agentId || ''),
+						agentName: body.agentName ? String(body.agentName) : undefined,
+						workspace: body.workspace ? String(body.workspace) : this.core.getConfig().workspaceRoot,
+						reason: body.reason ? String(body.reason) : undefined,
+						leaseMs: typeof body.leaseMs === 'number' ? body.leaseMs : undefined,
+						immediate: Boolean(body.immediate),
+					});
+					reply(result.granted ? 200 : 409, result);
+					return;
+				}
+
+				if (req.method === 'POST' && pathname === '/api/v1/locks/release') {
+					const body = await this.readBody(req);
+					const workspace = body.workspace ? String(body.workspace) : undefined;
+					if (body.force) {
+						reply(200, this.core.locks.forceReleaseLock(String(body.path || ''), workspace));
+					} else {
+						reply(
+							200,
+							this.core.locks.releaseLock(
+								String(body.path || ''),
+								String(body.agentId || ''),
+								typeof body.fencingToken === 'number' ? body.fencingToken : undefined,
+								workspace,
+							),
+						);
+					}
+					return;
+				}
+
+				if (req.method === 'POST' && pathname === '/api/v1/locks/heartbeat') {
+					const body = await this.readBody(req);
+					reply(
+						200,
+						this.core.locks.heartbeat(
+							String(body.path || ''),
+							String(body.agentId || ''),
+							typeof body.fencingToken === 'number' ? body.fencingToken : undefined,
+							typeof body.leaseMs === 'number' ? body.leaseMs : undefined,
+							body.workspace ? String(body.workspace) : undefined,
+						),
+					);
+					return;
+				}
+
+				if (req.method === 'POST' && pathname === '/api/v1/locks/release-all') {
+					const body = await this.readBody(req);
+					const released = this.core.locks.releaseAllLocks(
+						body.workspace ? String(body.workspace) : undefined,
+					);
+					reply(200, { released });
+					return;
+				}
+
+				// Kanban endpoints
+				if (req.method === 'GET' && pathname === '/api/v1/kanban') {
+					const board = await this.core.kanban.syncAll();
+					reply(200, board);
+					return;
+				}
+
+				if (req.method === 'POST' && pathname === '/api/v1/kanban/sync') {
+					const board = await this.core.kanban.syncAll();
+					reply(200, board);
+					return;
+				}
+
+				if (req.method === 'POST' && pathname === '/api/v1/kanban/tasks') {
+					const body = await this.readBody(req);
+					const task = await this.core.kanban.createTask(
+						String(body.title || ''),
+						(body.status as KanbanStatus) || 'todo',
+						body.id ? String(body.id) : undefined,
+					);
+					reply(201, { task });
+					return;
+				}
+
+				const taskStatusMatch = pathname.match(/^\/api\/v1\/kanban\/tasks\/([^/]+)\/status$/);
+				if (req.method === 'POST' && taskStatusMatch) {
+					const taskId = decodeURIComponent(taskStatusMatch[1]);
+					const body = await this.readBody(req);
+					const task = await this.core.kanban.updateTaskStatus(
+						taskId,
+						String(body.status || 'todo') as KanbanStatus,
+						body.summaryComment ? String(body.summaryComment) : undefined,
+					);
+					reply(task ? 200 : 404, task ? { task } : { error: 'Task not found' });
+					return;
+				}
+
+				const taskAssignMatch = pathname.match(/^\/api\/v1\/kanban\/tasks\/([^/]+)\/assign$/);
+				if (req.method === 'POST' && taskAssignMatch) {
+					const taskId = decodeURIComponent(taskAssignMatch[1]);
+					const body = await this.readBody(req);
+					const task = await this.core.kanban.assignTask(taskId, String(body.agentId || ''));
+					reply(task ? 200 : 404, task ? { task } : { error: 'Task not found' });
+					return;
+				}
+
+				// Graph & Compression endpoints
+				if (req.method === 'GET' && pathname === '/api/v1/graph') {
+					const combined = this.core.getCombinedState();
+					const discovered = discoverAvailableModels({
+						providerStates: combined.providers,
+						configuredMappings: combined.modelMappings,
+						catalogModelIds: Object.keys(MODEL_PRICING),
+					});
+					reply(
+						200,
+						this.core.graph.getSummary(
+							combined.providers,
+							this.core.agents.listAgents(false),
+							discovered,
+						),
+					);
+					return;
+				}
+
+				if (req.method === 'POST' && pathname === '/api/v1/graph/findings') {
+					const body = await this.readBody(req);
+					const finding = this.core.graph.addFinding({
+						workspace: String(body.workspace || this.core.getConfig().workspaceRoot),
+						agentId: String(body.agentId || 'anonymous'),
+						taskId: body.taskId ? String(body.taskId) : undefined,
+						title: String(body.title || 'Finding'),
+						summary: String(body.summary || ''),
+						files: Array.isArray(body.files) ? body.files.map(String) : [],
+					});
+					reply(201, { finding });
+					return;
+				}
+
+				if (req.method === 'POST' && pathname === '/api/v1/graph/compress') {
+					const body = await this.readBody(req);
+					const kind = String(body.kind || 'error_log');
+					const content = String(body.content || '');
+					const result =
+						kind === 'git_diff'
+							? await this.core.llmBridge.summarizeGitDiff(content)
+							: kind === 'classify_blocker'
+								? await this.core.llmBridge.classifyBlockerSeverity(content)
+								: await this.core.llmBridge.summarizeErrorLog(content);
+					reply(200, result);
+					return;
+				}
+
+				// Notifications endpoints
+				if (req.method === 'GET' && pathname === '/api/v1/notifications') {
+					reply(200, { notifications: this.core.notifications.list(80) });
+					return;
+				}
+
+				if (req.method === 'POST' && pathname === '/api/v1/notifications/ack-all') {
+					const count = this.core.notifications.acknowledgeAll();
+					reply(200, { ok: true, count });
+					return;
+				}
+
+				const notifAckMatch = pathname.match(/^\/api\/v1\/notifications\/([^/]+)\/ack$/);
+				if (req.method === 'POST' && notifAckMatch) {
+					const id = decodeURIComponent(notifAckMatch[1]);
+					const acked = this.core.notifications.acknowledge(id);
+					reply(acked ? 200 : 404, { acked });
+					return;
+				}
+
+				// Orchestration Missions endpoints
+				if (req.method === 'GET' && pathname === '/api/v1/missions') {
+					reply(200, { missions: this.core.orchestrator.listMissions(50) });
+					return;
+				}
+
+				if (req.method === 'POST' && pathname === '/api/v1/missions') {
+					const body = await this.readBody(req);
+					const objective = String(body.objective || '').trim();
+					if (!objective) {
+						reply(400, { error: 'objective is required' });
+						return;
+					}
+					const mission = this.core.orchestrator.createMission({
+						title: body.title ? String(body.title) : undefined,
+						objective,
+						workspaceRoot: body.workspaceRoot
+							? String(body.workspaceRoot)
+							: this.core.getConfig().workspaceRoot,
+						tasks: Array.isArray(body.tasks) ? (body.tasks as CreateMissionInput['tasks']) : undefined,
+						policyOverride:
+							body.policyOverride && typeof body.policyOverride === 'object'
+								? (body.policyOverride as PartialAskPolicyConfig)
+								: undefined,
+					});
+					if (body.autoStart) {
+						void this.core.orchestrator.runMission(mission.id).catch(() => {});
+					}
+					reply(201, { mission });
+					return;
+				}
+
+				const missionIdMatch = pathname.match(/^\/api\/v1\/missions\/([^/]+)$/);
+				if (req.method === 'GET' && missionIdMatch) {
+					const mission = this.core.orchestrator.getMission(decodeURIComponent(missionIdMatch[1]));
+					reply(mission ? 200 : 404, mission ? { mission } : { error: 'Mission not found' });
+					return;
+				}
+
+				const missionActionMatch = pathname.match(/^\/api\/v1\/missions\/([^/]+)\/(start|pause|resume|cancel|consolidate)$/);
+				if (req.method === 'POST' && missionActionMatch) {
+					const missionId = decodeURIComponent(missionActionMatch[1]);
+					const action = missionActionMatch[2];
+					const body = await this.readBody(req);
+					if (action === 'pause') {
+						reply(200, { mission: this.core.orchestrator.pauseMission(missionId) });
+						return;
+					}
+					if (action === 'cancel') {
+						reply(200, { mission: this.core.orchestrator.cancelMission(missionId) });
+						return;
+					}
+					if (action === 'consolidate') {
+						const m = this.core.orchestrator.getMission(missionId);
+						if (!m) {
+							reply(404, { error: 'Mission not found' });
+							return;
+						}
+						const integration = await this.core.orchestrator.consolidateMission(m);
+						reply(200, { mission: this.core.orchestrator.getMission(missionId), integration });
+						return;
+					}
+					if (body.wait === true) {
+						const m = await this.core.orchestrator.runMission(missionId);
+						reply(200, { mission: m });
+					} else {
+						void this.core.orchestrator.runMission(missionId).catch(() => {});
+						reply(202, { accepted: true, mission: this.core.orchestrator.getMission(missionId) });
+					}
+					return;
+				}
+
+				const taskReassignMatch = pathname.match(/^\/api\/v1\/missions\/([^/]+)\/tasks\/([^/]+)\/reassign$/);
+				if (req.method === 'POST' && taskReassignMatch) {
+					const missionId = decodeURIComponent(taskReassignMatch[1]);
+					const taskId = decodeURIComponent(taskReassignMatch[2]);
+					const body = await this.readBody(req);
+					const override: Partial<ModelAssignment> = {
+						provider: body.provider ? String(body.provider) : undefined,
+						engine: body.engine ? String(body.engine) : undefined,
+						model: body.model ? String(body.model) : undefined,
+						effort: body.effort ? (String(body.effort) as ModelAssignment['effort']) : undefined,
+					};
+					const task = this.core.orchestrator.reassignTask(missionId, taskId, override);
+					reply(200, { task, mission: this.core.orchestrator.getMission(missionId) });
+					return;
+				}
+
+				// Mission Approvals & Human Arbitration endpoints
+				if (req.method === 'GET' && pathname === '/api/v1/approvals') {
+					const statusFilter = url.searchParams.get('status') as 'pending' | 'approved' | 'rejected' | null;
+					reply(200, { approvals: this.core.orchestrator.listApprovals(statusFilter ?? undefined, 100) });
+					return;
+				}
+
+				const approvalDecideMatch = pathname.match(/^\/api\/v1\/approvals\/([^/]+)\/decide$/);
+				if (req.method === 'POST' && approvalDecideMatch) {
+					const approvalId = decodeURIComponent(approvalDecideMatch[1]);
+					const body = await this.readBody(req);
+					const decision = body.decision === 'approved' ? 'approved' : body.decision === 'rejected' ? 'rejected' : null;
+					if (!decision) {
+						reply(400, { error: 'decision must be "approved" or "rejected"' });
+						return;
+					}
+					const res = await this.core.orchestrator.decideApproval(
+						approvalId,
+						decision,
+						body.note ? String(body.note) : undefined,
+						Boolean(body.autoResume),
+					);
+					reply(200, res);
+					return;
+				}
+
+				// Inter-agent Peer Bus endpoints
+				if (req.method === 'GET' && pathname === '/api/v1/peers') {
+					const topic = url.searchParams.get('topic') ?? undefined;
+					reply(200, {
+						peers: this.core.peers.listPeers(topic),
+						messages: this.core.peers.listMessages({ limit: 40 }),
+					});
+					return;
+				}
+
+				if (req.method === 'POST' && pathname === '/api/v1/peers/register') {
+					const body = await this.readBody(req);
+					const entry = this.core.peers.registerPeer({
+						identity: String(body.identity || ''),
+						alias: String(body.alias || ''),
+						provider: String(body.provider || 'unknown'),
+						engine: String(body.engine || 'unknown'),
+						model: body.model ? String(body.model) : undefined,
+						missionId: body.missionId ? String(body.missionId) : undefined,
+						taskId: body.taskId ? String(body.taskId) : undefined,
+						role: body.role ? String(body.role) : undefined,
+						responsibility: body.responsibility ? String(body.responsibility) : undefined,
+						cwd: body.cwd ? String(body.cwd) : this.core.getConfig().workspaceRoot,
+					});
+					reply(200, { peer: entry });
+					return;
+				}
+
+				if (req.method === 'POST' && pathname === '/api/v1/peers/send') {
+					const body = await this.readBody(req);
+					const res = this.core.peers.sendMessage({
+						fromId: String(body.fromId || 'daemon'),
+						to: String(body.to || ''),
+						subject: String(body.subject || 'Peer message'),
+						body: String(body.body || ''),
+						kind: body.kind ? (String(body.kind) as never) : 'request',
+						missionId: body.missionId ? String(body.missionId) : undefined,
+						taskId: body.taskId ? String(body.taskId) : undefined,
+						expectsReply: body.expectsReply !== false,
+						permissionOverride: body.permissionOverride,
+					});
+					reply(res.accepted ? 200 : 400, res);
+					return;
+				}
+
+				const peerInboxMatch = pathname.match(/^\/api\/v1\/peers\/([^/]+)\/inbox$/);
+				if (req.method === 'GET' && peerInboxMatch) {
+					const peerId = decodeURIComponent(peerInboxMatch[1]);
+					reply(200, { messages: this.core.peers.readInbox(peerId) });
+					return;
+				}
+
+				// Policy, Engines & Kit Profiles endpoints
+				if (req.method === 'GET' && pathname === '/api/v1/policy') {
+					const wsRoot = this.core.getConfig().workspaceRoot;
+					const policy = loadEffectivePolicy({ workspaceRoot: wsRoot });
+					reply(200, {
+						policy,
+						validation: validatePolicyConfig(policy),
+						globalPath: globalPolicyConfigPath(),
+						projectPath: projectPolicyConfigPath(wsRoot),
+					});
+					return;
+				}
+
+				if (req.method === 'POST' && pathname === '/api/v1/policy') {
+					const body = await this.readBody(req);
+					const scope = body.scope === 'project' ? 'project' : 'global';
+					const targetPath =
+						scope === 'project'
+							? projectPolicyConfigPath(this.core.getConfig().workspaceRoot)
+							: globalPolicyConfigPath();
+					const patch = (body.policy ?? body) as PartialAskPolicyConfig;
+					const saved = savePolicyConfig(targetPath, patch);
+					reply(200, { policy: saved, path: targetPath, validation: validatePolicyConfig(saved) });
+					return;
+				}
+
+				if (req.method === 'GET' && pathname === '/api/v1/engines') {
+					const policy = loadEffectivePolicy({ workspaceRoot: this.core.getConfig().workspaceRoot });
+					const engines = await this.core.orchestrator.adapters.detectAll(policy);
+					reply(200, { engines });
+					return;
+				}
+
+				if (req.method === 'GET' && pathname === '/api/v1/kit/profiles') {
+					const policy = loadEffectivePolicy({ workspaceRoot: this.core.getConfig().workspaceRoot });
+					const catalog = loadKitCatalog(policy.externalKitPackPath || undefined, this.core.version);
+					reply(200, { catalog, activeProfile: policy.activeProfile });
+					return;
+				}
+
+				if (req.method === 'POST' && pathname === '/api/v1/kit/sync') {
+					const body = await this.readBody(req);
+					const wsRoot = this.core.getConfig().workspaceRoot;
+					const policy = loadEffectivePolicy({ workspaceRoot: wsRoot });
+					const res = syncKitProfile({
+						targetDir: body.targetDir ? String(body.targetDir) : wsRoot,
+						profile: body.profile ? String(body.profile) : policy.activeProfile,
+						scope: body.scope === 'global' ? 'global' : 'project',
+						packPath: body.packPath ? String(body.packPath) : policy.externalKitPackPath || undefined,
+						dryRun: Boolean(body.dryRun),
+						adopt: Boolean(body.adopt),
+						clean: Boolean(body.clean),
+						currentVersion: this.core.version,
+					});
+					if (res.applied && !body.clean && body.profile) {
+						savePolicyConfig(projectPolicyConfigPath(wsRoot), { activeProfile: String(body.profile) });
+					}
+					reply(res.conflicts.length > 0 ? 409 : 200, res);
+					return;
+				}
+
+				// MCP JSON-RPC over HTTP endpoint
+				if (req.method === 'POST' && pathname === '/api/v1/mcp') {
+					const body = (await this.readBody(req)) as unknown as JsonRpcRequest;
+					const resp = await this.core.mcp.handleRequest(body);
+					reply(200, resp ?? { ok: true });
+					return;
+				}
+
+				reply(404, { error: `Route not found: ${req.method} ${pathname}` });
+			} catch (err) {
+				reply(500, {
+					error: err instanceof Error ? err.message : String(err),
+				});
+			}
+		});
+
+		const port = this.options.port ?? this.core.getConfig().daemonPort ?? 4848;
+
+		return new Promise((resolve, reject) => {
+			this.server!.once('error', reject);
+			this.server!.listen(port, host, () => {
+				const addr = this.server!.address();
+				this.boundPort = typeof addr === 'object' && addr ? addr.port : port;
+				this.core.orchestrator.recoverInterruptedOnStartup();
+				resolve(this.boundPort);
+			});
+		});
+	}
+
+	async stop(): Promise<void> {
+		if (this.syncPollTimer) {
+			clearInterval(this.syncPollTimer);
+			this.syncPollTimer = null;
+		}
+		if (this.keepAliveTimer) {
+			clearInterval(this.keepAliveTimer);
+			this.keepAliveTimer = null;
+		}
+		if (this.sseHandler) {
+			this.core.off('sse', this.sseHandler);
+			this.sseHandler = null;
+		}
+		for (const client of this.sseClients) {
+			try {
+				client.end();
+			} catch {
+				/* ignore */
+			}
+		}
+		this.sseClients.clear();
+		if (!this.server) {
+			return;
+		}
+		const srv = this.server;
+		this.server = null;
+		this.boundPort = 0;
+		await new Promise<void>((resolve) => {
+			srv.close(() => resolve());
+		});
+	}
+}
