@@ -7,6 +7,9 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkRequest
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
@@ -18,10 +21,12 @@ import io.github.annonywolfroda.ask.widget.QuotaWidgetProvider
 import org.json.JSONObject
 import java.util.Calendar
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.min
 
 class SupervisionService : Service() {
     private val running = AtomicBoolean(false)
     private var workerThread: Thread? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -46,7 +51,7 @@ class SupervisionService : Service() {
             )
             val ongoing = NotificationCompat.Builder(this, CHANNEL_SERVICE)
                 .setContentTitle("ASK Supervision Active")
-                .setContentText("Monitoring AI quotas, locks & active agents")
+                .setContentText("Monitoring missions, decisions, quotas & agents")
                 .setSmallIcon(android.R.drawable.stat_notify_sync)
                 .setContentIntent(openAppIntent)
                 .setOngoing(true)
@@ -61,9 +66,26 @@ class SupervisionService : Service() {
                 startForeground(1, ongoing)
             }
 
+            registerNetworkRecoveryCallback()
             workerThread = Thread { runLoop() }.apply { start() }
         }
         return START_STICKY
+    }
+
+    /** Immediately wakes the SSE reconnection loop when Android switches Wi-Fi / 4G / WireGuard. */
+    private fun registerNetworkRecoveryCallback() {
+        try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            val cb = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    workerThread?.interrupt()
+                }
+            }
+            cm.registerNetworkCallback(NetworkRequest.Builder().build(), cb)
+            networkCallback = cb
+        } catch (_: Exception) {
+            /* best effort */
+        }
     }
 
     private fun broadcastLocalUpdate() {
@@ -73,9 +95,11 @@ class SupervisionService : Service() {
     private fun runLoop() {
         val prefs = ConfigPrefs(this)
         val client = AskApiClient(prefs)
+        var backoffMs = 2000L
         while (running.get()) {
             try {
                 client.fetchStatus()
+                backoffMs = 2000L
                 QuotaWidgetProvider.refreshAll(this)
                 AgentWidgetProvider.refreshAll(this)
                 broadcastLocalUpdate()
@@ -84,10 +108,17 @@ class SupervisionService : Service() {
                     onEvent = { event, data ->
                         if (event == "status_updated") {
                             prefs.cachedStatusJson = data
+                            prefs.lastSyncEpochMs = System.currentTimeMillis()
                             QuotaWidgetProvider.refreshAll(this)
                             AgentWidgetProvider.refreshAll(this)
                             broadcastLocalUpdate()
-                        } else if (event == "agent_event" || event == "lock_event") {
+                        } else if (
+                            event == "agent_event" ||
+                            event == "lock_event" ||
+                            event == "mission_updated" ||
+                            event == "approval_requested" ||
+                            event == "approval_decided"
+                        ) {
                             try {
                                 client.fetchStatus()
                                 QuotaWidgetProvider.refreshAll(this)
@@ -103,10 +134,14 @@ class SupervisionService : Service() {
                 )
             } catch (_: Exception) {
                 try {
-                    Thread.sleep(5000L)
+                    Thread.sleep(backoffMs)
                 } catch (_: InterruptedException) {
-                    break
+                    // Network callback woke us up for fast reconnect — reset backoff
+                    if (!running.get()) break
+                    backoffMs = 2000L
+                    continue
                 }
+                backoffMs = min(30_000L, backoffMs * 2)
             }
         }
     }
@@ -118,8 +153,13 @@ class SupervisionService : Service() {
             val severity = n.optString("severity", "info")
             val title = n.optString("title", "ASK Alert")
             val message = n.optString("message", "")
-            val recipient = n.optString("recipient", "human")
-            val deliverToUser = if (n.has("deliverToUser")) n.optBoolean("deliverToUser", true) else true
+            val payload = n.optJSONObject("payload")
+            val recipient = n.optString("recipient", payload?.optString("recipient", "human") ?: "human")
+            val deliverToUser = when {
+                n.has("deliverToUser") -> n.optBoolean("deliverToUser", true)
+                payload != null && payload.has("deliverToUser") -> payload.optBoolean("deliverToUser", true)
+                else -> true
+            }
 
             // Hierarchical routing invariant: NEVER wake the human on Android for internal
             // orchestrator/agent-only requests or policy-suppressed events.
@@ -139,7 +179,12 @@ class SupervisionService : Service() {
                 "lock_conflict" -> CHANNEL_LOCKS
                 else -> CHANNEL_QUOTA
             }
-            val notifId = (System.currentTimeMillis() % 100000).toInt() + 100
+            val dedupKey = n.optString("dedupKey", "")
+            val notifId = if (dedupKey.isNotBlank()) {
+                (dedupKey.hashCode() and 0x7fffffff) % 90000 + 100
+            } else {
+                (System.currentTimeMillis() % 100000).toInt() + 100
+            }
             val builder = NotificationCompat.Builder(this, channel)
                 .setSmallIcon(android.R.drawable.ic_dialog_info)
                 .setContentTitle(title)
@@ -148,7 +193,6 @@ class SupervisionService : Service() {
                 .setAutoCancel(true)
                 .setPriority(if (severity == "critical" || severity == "error") NotificationCompat.PRIORITY_HIGH else NotificationCompat.PRIORITY_DEFAULT)
 
-            val payload = n.optJSONObject("payload")
             val agentId = payload?.optString("agentId", "") ?: ""
             if (kind == "intervention_required" && agentId.isNotBlank()) {
                 val approveIntent = PendingIntent.getBroadcast(
@@ -190,6 +234,14 @@ class SupervisionService : Service() {
     override fun onDestroy() {
         running.set(false)
         workerThread?.interrupt()
+        networkCallback?.let { cb ->
+            try {
+                val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+                cm.unregisterNetworkCallback(cb)
+            } catch (_: Exception) {
+            }
+        }
+        networkCallback = null
         super.onDestroy()
     }
 

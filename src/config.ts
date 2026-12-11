@@ -85,6 +85,10 @@ export function readConfig(): ExtensionConfig {
 		},
 		daemonEnabled: get<boolean>('daemon.enabled', base.daemonEnabled),
 		daemonHost: get<string>('daemon.host', base.daemonHost) || base.daemonHost,
+		daemonBindHosts: (() => {
+			const configured = get<string[]>('daemon.bindHosts', []);
+			return Array.isArray(configured) && configured.length > 0 ? configured.map(String).filter(Boolean) : base.daemonBindHosts;
+		})(),
 		daemonPort: get<number>('daemon.port', base.daemonPort),
 		daemonToken: get<string>('daemon.token', '') || base.daemonToken,
 		notificationProfile: get<NotificationProfileMode>('notifications.profile', base.notificationProfile),
@@ -111,6 +115,18 @@ export function readConfig(): ExtensionConfig {
 		ollamaModel: get<string>('localLlm.model', base.ollamaModel) || base.ollamaModel,
 		kanbanFilePath: get<string>('kanban.filePath', '') || base.kanbanFilePath,
 		githubRepo: get<string>('kanban.githubRepo', '') || base.githubRepo,
+		githubRepos: (() => {
+			const configured = get<string[]>('kanban.githubRepos', []);
+			return Array.isArray(configured) && configured.length > 0 ? configured.map(String).filter(Boolean) : base.githubRepos;
+		})(),
+		githubProjects: (() => {
+			const configured = get<string[]>('kanban.githubProjects', []);
+			return Array.isArray(configured) && configured.length > 0 ? configured.map(String).filter(Boolean) : base.githubProjects;
+		})(),
+		githubAutoDiscoverSubmodules: get<boolean>(
+			'kanban.autoDiscoverSubmodules',
+			base.githubAutoDiscoverSubmodules,
+		),
 		linearApiKey: get<string>('kanban.linearApiKey', '') || base.linearApiKey,
 		notionApiKey: get<string>('kanban.notionApiKey', '') || base.notionApiKey,
 		notionDatabaseId: get<string>('kanban.notionDatabaseId', '') || base.notionDatabaseId,

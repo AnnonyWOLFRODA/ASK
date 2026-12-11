@@ -24,6 +24,14 @@ class ConfigPrefs(context: Context) {
         get() = prefs.getString("cached_status_json", null)
         set(value) = prefs.edit().putString("cached_status_json", value).apply()
 
+    var lastSyncEpochMs: Long
+        get() = prefs.getLong("last_sync_epoch_ms", 0L)
+        set(value) = prefs.edit().putLong("last_sync_epoch_ms", value).apply()
+
+    var activeTab: String
+        get() = prefs.getString("active_tab", "missions") ?: "missions"
+        set(value) = prefs.edit().putString("active_tab", value).apply()
+
     var quietHoursStart: Int
         get() = prefs.getInt("quiet_start", -1)
         set(value) = prefs.edit().putInt("quiet_start", value).apply()
@@ -35,6 +43,14 @@ class ConfigPrefs(context: Context) {
     var notifyMinorWarnings: Boolean
         get() = prefs.getBoolean("notify_minor_warnings", true)
         set(value) = prefs.edit().putBoolean("notify_minor_warnings", value).apply()
+
+    fun isSectionCollapsed(key: String, defaultCollapsed: Boolean = false): Boolean {
+        return prefs.getBoolean("sec_collapsed_$key", defaultCollapsed)
+    }
+
+    fun setSectionCollapsed(key: String, collapsed: Boolean) {
+        prefs.edit().putBoolean("sec_collapsed_$key", collapsed).apply()
+    }
 }
 
 class AskApiClient(private val prefs: ConfigPrefs) {
@@ -70,10 +86,16 @@ class AskApiClient(private val prefs: ConfigPrefs) {
         return readResponse(conn)
     }
 
+    fun checkHealth(): JSONObject {
+        val conn = openConnection("/api/v1/health", "GET")
+        return JSONObject(readResponse(conn))
+    }
+
     fun fetchStatus(): DaemonStatusModel {
         val conn = openConnection("/api/v1/status", "GET")
         val json = readResponse(conn)
         prefs.cachedStatusJson = json
+        prefs.lastSyncEpochMs = System.currentTimeMillis()
         return StatusParser.parseDaemonStatus(json)
     }
 
@@ -82,11 +104,42 @@ class AskApiClient(private val prefs: ConfigPrefs) {
         val statusObj = JSONObject(raw).optJSONObject("status")
         val json = statusObj?.toString() ?: raw
         prefs.cachedStatusJson = json
+        prefs.lastSyncEpochMs = System.currentTimeMillis()
         return StatusParser.parseDaemonStatus(json)
     }
 
     private fun encodePathSegment(raw: String): String {
         return URLEncoder.encode(raw, "UTF-8").replace("+", "%20")
+    }
+
+    fun decideApproval(approvalId: String, decision: String, persistAsMandate: Boolean = false) {
+        val payload = JSONObject()
+            .put("decision", decision)
+            .put("autoResume", decision == "approved")
+            .put("persistAsMandate", persistAsMandate)
+        postJson("/api/v1/approvals/${encodePathSegment(approvalId)}/decide", payload)
+    }
+
+    fun missionAction(missionId: String, action: String) {
+        postJson("/api/v1/missions/${encodePathSegment(missionId)}/$action")
+    }
+
+    fun closeMission(missionId: String, reason: String) {
+        postJson(
+            "/api/v1/missions/${encodePathSegment(missionId)}/close",
+            JSONObject().put("reason", reason).put("note", "Closed from ASK Android"),
+        )
+    }
+
+    fun installDevMandates() {
+        postJson("/api/v1/mandates/preset/dev", JSONObject())
+    }
+
+    fun revokeMandate(mandateId: String) {
+        postJson(
+            "/api/v1/mandates/${encodePathSegment(mandateId)}/revoke",
+            JSONObject().put("reason", "Revoked from ASK Android"),
+        )
     }
 
     fun agentAction(agentId: String, action: String) {

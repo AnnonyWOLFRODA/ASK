@@ -21,6 +21,8 @@ export interface ConnectorStatus {
 	taskCount: number;
 	lastSyncedAt?: number;
 	error?: string;
+	discoveredRepos?: string[];
+	discoveredProjects?: string[];
 }
 
 export interface KanbanSecretResolver {
@@ -50,6 +52,11 @@ export class KanbanSyncHub {
 			() => this.getConfig().githubRepo,
 			() => this.secretResolver.getGitHubToken?.() || process.env.GITHUB_TOKEN || process.env.GH_TOKEN || null,
 			() => this.getConfig().workspaceRoot || process.cwd(),
+			{
+				getRepos: () => this.getConfig().githubRepos ?? [],
+				getProjects: () => this.getConfig().githubProjects ?? [],
+				getAutoDiscoverSubmodules: () => this.getConfig().githubAutoDiscoverSubmodules !== false,
+			},
 		);
 		const linear = new LinearKanbanConnector(
 			() => this.secretResolver.getLinearApiKey?.() || this.getConfig().linearApiKey,
@@ -91,6 +98,8 @@ export class KanbanSyncHub {
 			taskCount,
 			lastSyncedAt,
 			error: error ? redactSecrets(error) : undefined,
+			discoveredRepos: diag.discoveredRepos,
+			discoveredProjects: diag.discoveredProjects,
 		};
 	}
 

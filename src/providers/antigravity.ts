@@ -89,6 +89,36 @@ function execAgy(binary: string, args: string[], timeoutMs = 12000): Promise<{ o
 	});
 }
 
+export const ANTIGRAVITY_MIN_QUOTA_VERSION = '1.5.22';
+
+/** Extracts a numeric [major, minor, patch] tuple from `agy --version` output. */
+export function parseAntigravitySemver(versionText: string | undefined): [number, number, number] | null {
+	if (!versionText) {
+		return null;
+	}
+	const m = versionText.match(/(\d+)\.(\d+)\.(\d+)/);
+	if (!m) {
+		return null;
+	}
+	return [Number(m[1]), Number(m[2]), Number(m[3])];
+}
+
+/** Returns true if the detected Antigravity CLI version supports official `agy usage --json` (>= 1.5.22). */
+export function isAntigravityQuotaCapableVersion(versionText: string | undefined): boolean | null {
+	const parsed = parseAntigravitySemver(versionText);
+	if (!parsed) {
+		return null;
+	}
+	const [maj, min, pat] = parsed;
+	if (maj !== 1) {
+		return maj > 1;
+	}
+	if (min !== 5) {
+		return min > 5;
+	}
+	return pat >= 22;
+}
+
 /**
  * Pure parser for official `agy usage --json` output (Antigravity CLI v1.5.22+).
  * Converts official `remaining_fraction` (0..1) into verified utilization percentage (0..100).
@@ -179,23 +209,76 @@ export class AntigravityProvider implements UsageProvider {
 		}
 		const verRes = await execAgy(bin, ['--version'], 5000);
 		const version = verRes.ok ? verRes.stdout.trim().split(/\r?\n/)[0] : undefined;
+		const versionCapable = isAntigravityQuotaCapableVersion(version);
 
-		const usageRes = await execAgy(bin, ['usage', '--json'], 12000);
-		if (!usageRes.ok) {
-			const combined = `${usageRes.stderr}\n${usageRes.stdout}`.trim();
-			if (/authentication required|not logged in|login/i.test(combined)) {
-				throw new Error('Antigravity CLI requires login (`agy login`)');
-			}
-			// Older agy versions (<1.5.22) lack `agy usage --json`: report honest unknown quota
+		if (versionCapable === false) {
 			return {
 				id: this.id,
 				label: this.label,
 				plan: version ? `agy ${version}` : 'Antigravity CLI',
 				quotaStatus: 'unknown',
+				source: 'agy --version',
+				availability: 'incompatible_version',
+				availabilityDetail: `Installed Antigravity CLI (${version}) is older than ${ANTIGRAVITY_MIN_QUOTA_VERSION} and does not expose \`agy usage --json\`. Upgrade agy to >= ${ANTIGRAVITY_MIN_QUOTA_VERSION} for quota telemetry.`,
 				windows: [
 					{
 						key: 'antigravity-unknown',
-						label: 'Quota (upgrade agy ≥1.5.22)',
+						label: `Quota unavailable (agy < ${ANTIGRAVITY_MIN_QUOTA_VERSION})`,
+						scope: 'short',
+						percent: 0,
+						resetsAt: null,
+						detail: `Unknown — incompatible agy ${version || ''} (requires >= ${ANTIGRAVITY_MIN_QUOTA_VERSION})`,
+						confidence: 'unknown',
+					},
+				],
+				stats: [
+					{ label: 'CLI Version', value: version || 'unknown' },
+					{ label: 'Quota Telemetry', value: `Incompatible (< ${ANTIGRAVITY_MIN_QUOTA_VERSION})` },
+				],
+				fetchedAt: new Date(),
+			};
+		}
+
+		const usageRes = await execAgy(bin, ['usage', '--json'], 12000);
+		if (!usageRes.ok) {
+			const combined = `${usageRes.stderr}\n${usageRes.stdout}`.trim();
+			if (/authentication required|not logged in|login/i.test(combined)) {
+				return {
+					id: this.id,
+					label: this.label,
+					plan: version ? `agy ${version}` : 'Antigravity CLI',
+					quotaStatus: 'unknown',
+					source: 'agy usage --json',
+					availability: 'unauthenticated',
+					availabilityDetail: 'Antigravity CLI requires authentication (`agy login`).',
+					windows: [
+						{
+							key: 'antigravity-unauth',
+							label: 'Quota (login required)',
+							scope: 'short',
+							percent: 0,
+							resetsAt: null,
+							detail: 'Unknown — run `agy login`',
+							confidence: 'unknown',
+						},
+					],
+					stats: [{ label: 'Status', value: 'Unauthenticated' }],
+					fetchedAt: new Date(),
+				};
+			}
+			// Older or incompatible agy build lacking `agy usage --json`: report honest unknown quota
+			return {
+				id: this.id,
+				label: this.label,
+				plan: version ? `agy ${version}` : 'Antigravity CLI',
+				quotaStatus: 'unknown',
+				source: 'agy usage --json',
+				availability: 'incompatible_version',
+				availabilityDetail: `\`agy usage --json\` failed on ${version || 'installed agy'}. Upgrade to >= ${ANTIGRAVITY_MIN_QUOTA_VERSION}.`,
+				windows: [
+					{
+						key: 'antigravity-unknown',
+						label: `Quota (upgrade agy >= ${ANTIGRAVITY_MIN_QUOTA_VERSION})`,
 						scope: 'short',
 						percent: 0,
 						resetsAt: null,
@@ -218,8 +301,10 @@ export class AntigravityProvider implements UsageProvider {
 			label: this.label,
 			plan: version ? `agy ${version}` : 'Antigravity CLI',
 			quotaStatus: 'verified',
+			source: 'agy usage --json',
+			availability: 'available',
 			windows: parsed.windows,
-			stats: [],
+			stats: version ? [{ label: 'CLI Version', value: version }] : [],
 			fetchedAt: new Date(),
 		};
 	}

@@ -1,5 +1,30 @@
 # Changelog
 
+## 5.1.0
+
+### Industrial Maturation: Reliable Launchers, Persistent Mandates, Failure Taxonomy, Multi-Interface Scoped Auth, Agent Hygiene, Multi-Project Kanban & Mission-First UX
+
+- **P0 — Self-healing launchers & CLI/MCP reliability (`kitManager.ts`, `cli.ts`, `mcpServerMain.ts`, `scripts/install-ask.sh`).**
+  - Eliminated the v5.0.0 silent exit-0 bug where `.cjs` shims called `require()` on `require.main === module` bundles. POSIX (`ask`, `ask-mcp`) and Windows (`.cmd`) launchers now execute Node directly against the bundle with proper path-with-spaces quoting and NVM (`NVM_DIR` / `NVM_SYMLINK`) resolution; `.cjs` wrappers invoke exported `main()` / `startMcpServerMain()` directly.
+  - Added `ask --version` / `ask version` (text & `--json`), non-zero exit code `2` + stderr message on unknown commands, and out-of-repo qualification of installed CLI & MCP launchers in space-containing directories.
+- **P0 — Precise 10-category failure taxonomy, proof-backed reconciliation & clean mission closure (`orchestrator.ts`, `daemon.ts`, `cli.ts`, `mcp/server.ts`).**
+  - Fixed false `"No available execution adapter"` escalations masking exit-code-1 and exit-code-0-unqualified failures; classifies every failure into `adapter_unavailable`, `invalid_command`, `process_failed`, `test_failed`, `invalid_contract`, `parse_error`, `timeout`, `quota_exhausted`, `interrupted`, or `execution_succeeded_unqualified`.
+  - Added `reconcileExternalTask` (`ask mission reconcile`, `POST /api/v1/missions/:id/tasks/:taskId/reconcile`, MCP `ask_reconcile_task`) requiring verifiable Git commit SHAs, file artifact SHA-256 hashes, and/or passing verification commands (never falsifies DAG state).
+  - Added `closeMission` (`ask mission close`, `POST /api/v1/missions/:id/close`, MCP `ask_close_mission`) for clean `abandoned`, `superseded`, or `partial_complete` closure while invalidating obsolete approvals.
+- **P0 — Explicit persistent revocable mandates (`mandateManager.ts`, `stateStore.ts`, `orchestrator.ts`).**
+  - Scoped by identity, role, granular action (`git_push_work_branch`, `open_pr`, `merge_to_dev`, `deploy_preprod`, `test_ephemeral_db`, `retry_reassign_task`), resources, repo, source/target branch, environment, preconditions, and optional duration; configurable dev-autonomy preset (`ask mandate preset-dev`), one-shot vs persistent approval (`--persist`), instant revocation (`ask mandate revoke`), and hard anti-privilege-escalation blocking delegation of `merge_to_main`, `deploy_prod`, `release_publish`, `credential_access`, `destructive_real_data`, and `destructive_fs`.
+- **P1 — Rich human arbitrations & multi-interface scoped network security (`tokenManager.ts`, `daemon.ts`, `config.ts`, `docs/NETWORK_AND_QR_PAIRING.md`).**
+  - Arbitrations surface exact action, initiator, authority, justification, repo/branch/env, affected resources, risks/consequences, alternatives, accept/reject effects, expiry, evidence logs, and clear action choices; manages `expired`, `superseded`, and `obsolete` lifecycles while guaranteeing internal agent/orchestrator decisions never notify humans.
+  - Simultaneous multi-interface listening (`--bind-hosts 127.0.0.1,10.8.0.1` / `ASK_DAEMON_BIND_HOSTS` / `ask.daemon.bindHosts`) eliminates external `socat` relays, refuses implicit `0.0.0.0` wildcard exposure, enforces source-IP-independent auth on `approve`/`admin` (and rejects `X-Forwarded-For` loopback relays without a token), adds revocable SHA-256-hashed scoped tokens (`read`, `supervise`, `approve`, `admin`), and adds `ask pair qr` (`ask://pair?...`) pairing.
+- **P1 — Agent detection hygiene, notification hysteresis & honest quotas (`agentCoordinator.ts`, `notificationHub.ts`, `daemon.ts`, `providers/antigravity.ts`, `registry.ts`).**
+  - Strictly separates active live agents from paginated historical/disconnected/zombie sessions (`entityKind`, `isActive`, `allowedControls`, Linux `STAT=Z` zombie detection, PID-reuse archiving); refuses inapplicable Pause/Stop controls on zombies and history.
+  - Deduplicates repeated Claude exhaustion forecasts via 15-minute cycle quantization, 20-minute hysteresis hold, in-place alert refresh (`updateCount`, `updatedAt`) with zero duplicate pushes, and automatic alert resolution (`resolvedAt`).
+  - Explicitly distinguishes incompatible older Antigravity CLI (`< 1.5.22`, `availability: 'incompatible_version'`) from quota-capable versions (`>= 1.5.22`), exposes telemetry provenance & freshness, and prevents misleading cross-window averages (`aggregate.basis` & `incompatibleSkipped`).
+- **P2 — Multi-repo / multi-GitHub-Projects Kanban, targeted integrations, safe updates & Mission-First UX (`remoteConnectors.ts`, `integrationManager.ts`, `sessionPopover.ts`, `android/`).**
+  - Auto-discovers `.gitmodules` submodules + `githubRepos[]` + org/user GitHub Projects v2 (`githubProjects[]`) with pagination and canonical deduplication preserving per-project column metadata (`projectRefs[]`).
+  - Uses stable `~/.ask/bin/` launchers in `planIntegration()`, supports `--targets`, and guards `ask update` / `ask daemon stop` against interrupting active missions.
+  - Overhauled VS Code Webview and Android app (`io.github.annonywolfroda.ask` v5.1.0) into the 6-level Mission-First hierarchy with collapsible remembered sections, search/filters, pagination, Android `WindowInsetsCompat` system-bar safe areas, `ask://pair` deep-link pairing, and `ConnectivityManager` SSE network-change recovery.
+
 ## 5.0.0
 
 ### Definitive ASK Identity, Hierarchical Notifications, Antigravity CLI Qualification & Standalone CLI Bundle

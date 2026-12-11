@@ -2,7 +2,7 @@
   "name": "ask-agent-supervision-kernel",
   "displayName": "ASK — Agent Supervision Kernel",
   "description": "ASK (Agent Supervision Kernel): multi-provider agent orchestration (DAG missions, worktree isolation, qualification loops, hierarchical authorizations & notification profiles), AgentKit-compatible profiles & peer bus, verified quota tracking (Claude, Codex, Antigravity, Copilot, OpenCode, Direct APIs), atomic anti-collision locks, MCP server, Kanban sync & Android remote control",
-  "version": "5.0.0",
+  "version": "5.1.0",
   "bin": {
     "ask": "./dist/cli.js",
     "ask-mcp": "./dist/mcp-server.js"
@@ -156,7 +156,13 @@
         "ask.daemon.host": {
           "type": "string",
           "default": "127.0.0.1",
-          "description": "Bind host for the ASK Core Daemon (use 0.0.0.0 or Tailscale IP with a token for mobile device access)."
+          "description": "Primary bind host for the ASK Core Daemon (defaults to loopback 127.0.0.1)."
+        },
+        "ask.daemon.bindHosts": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": [],
+          "description": "Optional explicit list of interfaces to listen on simultaneously (e.g. [\"127.0.0.1\", \"10.8.0.1\"] for local + WireGuard VPN). Never implicitly binds 0.0.0.0."
         },
         "ask.daemon.port": {
           "type": "number",
@@ -250,7 +256,24 @@
         "ask.kanban.githubRepo": {
           "type": "string",
           "default": "",
-          "description": "GitHub repository (owner/repo) for Kanban sync. Leave blank to detect from .git/config."
+          "description": "Primary GitHub repository (owner/repo) for Kanban sync. Leave blank to detect from .git/config."
+        },
+        "ask.kanban.githubRepos": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": [],
+          "description": "Additional GitHub repositories (owner/repo) aggregated into the unified Kanban board."
+        },
+        "ask.kanban.githubProjects": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": [],
+          "description": "GitHub Projects v2 references (e.g. \"owner/projects/1\" or project URL) aggregated and deduplicated into Kanban."
+        },
+        "ask.kanban.autoDiscoverSubmodules": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically discover GitHub repositories declared in workspace .gitmodules submodules."
         },
         "ask.kanban.linearApiKey": {
           "type": "string",

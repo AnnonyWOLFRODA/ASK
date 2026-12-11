@@ -144,7 +144,7 @@ export function resolveBuiltinAssetsDir(): string {
 	return candidates.find((c) => fs.existsSync(c)) ?? candidates[0];
 }
 
-export function loadKitCatalog(packPath?: string, currentVersion = '5.0.0'): KitProfileCatalog {
+export function loadKitCatalog(packPath?: string, currentVersion = '5.1.0'): KitProfileCatalog {
 	if (packPath && packPath.trim()) {
 		const resolved = path.resolve(packPath.trim());
 		const manifestPath = path.join(resolved, 'agentkit.json');
@@ -456,10 +456,147 @@ export function checkInstallationCompatibility(options: {
 	};
 }
 
+function shellSingleQuote(value: string): string {
+	return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+/**
+ * Generates a self-healing POSIX shell launcher that executes Node directly against the
+ * target bundle (NEVER via require() on a require.main===module bundle), resolves NVM/PATH
+ * reliably even in non-interactive SSH/cron/MCP shells, and safely quotes paths with spaces.
+ */
+export function generatePosixLauncherScript(options: {
+	name: string;
+	version: string;
+	targetScript: string;
+	installNodeBin: string;
+}): string {
+	const quotedTarget = shellSingleQuote(options.targetScript);
+	const quotedNode = shellSingleQuote(options.installNodeBin);
+	return [
+		'#!/usr/bin/env sh',
+		`# ASK stable POSIX launcher (${options.name}, v${options.version})`,
+		'set -eu',
+		`TARGET_SCRIPT=${quotedTarget}`,
+		`INSTALL_NODE_BIN=${quotedNode}`,
+		'',
+		'resolve_node() {',
+		'  if [ -n "${ASK_NODE_BIN:-}" ] && [ -x "${ASK_NODE_BIN}" ]; then',
+		'    printf "%s\\n" "${ASK_NODE_BIN}"',
+		'    return 0',
+		'  fi',
+		'  if [ -n "${INSTALL_NODE_BIN}" ] && [ -x "${INSTALL_NODE_BIN}" ]; then',
+		'    printf "%s\\n" "${INSTALL_NODE_BIN}"',
+		'    return 0',
+		'  fi',
+		'  if command -v node >/dev/null 2>&1; then',
+		'    command -v node',
+		'    return 0',
+		'  fi',
+		'  NVM_ROOT="${NVM_DIR:-${HOME:-}/.nvm}"',
+		'  if [ -d "${NVM_ROOT}/versions/node" ]; then',
+		'    BEST_NVM="$(ls -1 "${NVM_ROOT}/versions/node" 2>/dev/null | sort -V | tail -n 1 || true)"',
+		'    if [ -n "${BEST_NVM}" ] && [ -x "${NVM_ROOT}/versions/node/${BEST_NVM}/bin/node" ]; then',
+		'      printf "%s\\n" "${NVM_ROOT}/versions/node/${BEST_NVM}/bin/node"',
+		'      return 0',
+		'    fi',
+		'  fi',
+		'  for cand in /usr/local/bin/node /usr/bin/node /opt/homebrew/bin/node; do',
+		'    if [ -x "$cand" ]; then',
+		'      printf "%s\\n" "$cand"',
+		'      return 0',
+		'    fi',
+		'  done',
+		'  return 1',
+		'}',
+		'',
+		'if [ ! -f "${TARGET_SCRIPT}" ]; then',
+		`  echo "ASK launcher error (${options.name}): bundle not found at \${TARGET_SCRIPT}. Re-run 'ask update' or install-ask.sh." >&2`,
+		'  exit 127',
+		'fi',
+		'',
+		'NODE_BIN="$(resolve_node || true)"',
+		'if [ -z "${NODE_BIN}" ]; then',
+		`  echo "ASK launcher error (${options.name}): Node.js >= 20 not found on PATH or NVM. Set ASK_NODE_BIN or install Node." >&2`,
+		'  exit 127',
+		'fi',
+		'',
+		'exec "${NODE_BIN}" "${TARGET_SCRIPT}" "$@"',
+		'',
+	].join('\n');
+}
+
+/**
+ * Generates a self-healing Windows `.cmd` launcher executing Node directly against the
+ * target bundle (preserving spaces in paths, resolving NVM4W/PATH, and propagating exit codes).
+ */
+export function generateWindowsLauncherScript(options: {
+	name: string;
+	version: string;
+	targetScript: string;
+	installNodeBin: string;
+}): string {
+	return [
+		'@echo off',
+		'setlocal EnableExtensions',
+		`rem ASK stable Windows launcher (${options.name}, v${options.version})`,
+		`set "TARGET_SCRIPT=${options.targetScript}"`,
+		`set "INSTALL_NODE_BIN=${options.installNodeBin}"`,
+		'set "NODE_BIN="',
+		'if defined ASK_NODE_BIN if exist "%ASK_NODE_BIN%" set "NODE_BIN=%ASK_NODE_BIN%"',
+		'if not defined NODE_BIN if exist "%INSTALL_NODE_BIN%" set "NODE_BIN=%INSTALL_NODE_BIN%"',
+		'if not defined NODE_BIN for /f "delims=" %%I in (\'where node.exe 2^>nul\') do if not defined NODE_BIN set "NODE_BIN=%%I"',
+		'if not defined NODE_BIN if defined NVM_SYMLINK if exist "%NVM_SYMLINK%\\node.exe" set "NODE_BIN=%NVM_SYMLINK%\\node.exe"',
+		'if not exist "%TARGET_SCRIPT%" (',
+		`  echo ASK launcher error [${options.name}]: bundle not found at "%TARGET_SCRIPT%". 1>&2`,
+		'  exit /b 127',
+		')',
+		'if not defined NODE_BIN (',
+		`  echo ASK launcher error [${options.name}]: Node.js ^>= 20 not found on PATH or NVM. Set ASK_NODE_BIN or install Node. 1>&2`,
+		'  exit /b 127',
+		')',
+		'"%NODE_BIN%" "%TARGET_SCRIPT%" %*',
+		'exit /b %ERRORLEVEL%',
+		'',
+	].join('\r\n');
+}
+
+/**
+ * Generates a stable `.cjs` wrapper that invokes the target bundle's exported `main()`
+ * (or spawns Node directly as fallback) — NEVER silently exiting 0 when required.
+ */
+export function generateCjsWrapperScript(options: {
+	name: string;
+	version: string;
+	targetScript: string;
+}): string {
+	return [
+		'#!/usr/bin/env node',
+		`// ASK stable Node wrapper (${options.name}, v${options.version})`,
+		'const fs = require("fs");',
+		'const { spawnSync } = require("child_process");',
+		`const target = ${JSON.stringify(options.targetScript)};`,
+		'if (!fs.existsSync(target)) {',
+		`  console.error("ASK launcher error (${options.name}): bundle not found at " + target);`,
+		'  process.exit(127);',
+		'}',
+		'const mod = require(target);',
+		'if (typeof mod.main === "function") {',
+		'  mod.main(process.argv.slice(2));',
+		'} else if (typeof mod.startMcpServerMain === "function") {',
+		'  mod.startMcpServerMain();',
+		'} else {',
+		'  const res = spawnSync(process.execPath, [target, ...process.argv.slice(2)], { stdio: "inherit" });',
+		'  process.exit(res.status === null ? 1 : res.status);',
+		'}',
+		'',
+	].join('\n');
+}
+
 /**
  * Unified reproducible install & coordinated update:
  * - Safely migrates legacy `~/.cocrutv` -> `~/.ask` (non-destructive, idempotent) when upgrading
- * - Writes stable version-independent shims under `<ASK_HOME>/bin/` (`ask`, `ask-mcp`, plus temporary compatibility shims `cocrutv`, `cocrutv-mcp`)
+ * - Writes stable direct-execution launchers under `<ASK_HOME>/bin/` (`ask`, `ask-mcp`, plus temporary compatibility shims `cocrutv`, `cocrutv-mcp`)
  * - Preserves all user data (`state.db`, backups, custom settings)
  * - Migrates legacy v3 `config.json` -> `ask.config.json` safely without overwriting user edits
  * - Records version history in `install-manifest.json` for rollback diagnostics
@@ -494,20 +631,34 @@ export function installOrUpdateAsk(options: {
 
 	const createdLaunchers: string[] = [];
 	const writePair = (name: string, targetScript: string) => {
-		// Stable Node wrapper so hooks/MCP can reference `~/.ask/bin/ask.cjs` across upgrades
+		// Stable Node wrapper so legacy `node ~/.ask/bin/ask.cjs ...` invocations invoke main() directly
 		const cjsPath = path.join(binDir, `${name}.cjs`);
-		const cjsContent = `#!/usr/bin/env node\n// ASK stable launcher (v${options.version})\nrequire(${JSON.stringify(targetScript)});\n`;
+		const cjsContent = generateCjsWrapperScript({
+			name,
+			version: options.version,
+			targetScript,
+		});
 		atomicWrite(cjsPath, cjsContent, 0o755);
 		createdLaunchers.push(cjsPath);
 
 		if (process.platform === 'win32') {
 			const cmdPath = path.join(binDir, `${name}.cmd`);
-			const cmdContent = `@echo off\r\n"${process.execPath}" "${cjsPath}" %*\r\n`;
+			const cmdContent = generateWindowsLauncherScript({
+				name,
+				version: options.version,
+				targetScript,
+				installNodeBin: process.execPath,
+			});
 			atomicWrite(cmdPath, cmdContent);
 			createdLaunchers.push(cmdPath);
 		} else {
 			const shPath = path.join(binDir, name);
-			const shContent = `#!/usr/bin/env sh\nexec "${process.execPath}" "${cjsPath}" "$@"\n`;
+			const shContent = generatePosixLauncherScript({
+				name,
+				version: options.version,
+				targetScript,
+				installNodeBin: process.execPath,
+			});
 			atomicWrite(shPath, shContent, 0o755);
 			createdLaunchers.push(shPath);
 		}

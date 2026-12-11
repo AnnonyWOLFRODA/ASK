@@ -16,6 +16,7 @@ import {
 	startBackgroundDaemon,
 } from './core/integrationManager';
 import { installOrUpdateAsk, loadKitCatalog, syncKitProfile } from './core/kitManager';
+import { buildExampleDevAutonomyMandates } from './core/mandateManager';
 import { evaluateNotificationDelivery } from './core/notificationHub';
 import {
 	globalPolicyConfigPath,
@@ -113,7 +114,7 @@ function collectAvailableModels(combined: CombinedState): PanelAvailableModel[] 
 
 export function activate(context: vscode.ExtensionContext) {
 	const version =
-		(context.extension?.packageJSON?.version as string | undefined) ?? '5.0.0';
+		(context.extension?.packageJSON?.version as string | undefined) ?? '5.1.0';
 
 	function getMappings(): CombinedState['modelMappings'] {
 		const fromGlobal =
@@ -300,7 +301,7 @@ export function activate(context: vscode.ExtensionContext) {
 
 	async function ensureDaemonStarted(configChanged = false): Promise<void> {
 		const cfg = readConfig();
-		const nextKey = `${cfg.daemonHost}:${cfg.daemonPort}:${cfg.daemonToken || ''}`;
+		const nextKey = `${cfg.daemonHost}:${(cfg.daemonBindHosts || []).join(',')}:${cfg.daemonPort}:${cfg.daemonToken || ''}`;
 		if (!cfg.daemonEnabled) {
 			if (daemon) {
 				await daemon.stop();
@@ -337,6 +338,7 @@ export function activate(context: vscode.ExtensionContext) {
 				if (fs.existsSync(cliScriptPath)) {
 					const started = await startBackgroundDaemon({
 						host: cfg.daemonHost,
+						bindHosts: cfg.daemonBindHosts.length > 0 ? cfg.daemonBindHosts : undefined,
 						port: cfg.daemonPort,
 						token: cfg.daemonToken || undefined,
 						cliScriptPath,
@@ -359,6 +361,7 @@ export function activate(context: vscode.ExtensionContext) {
 
 		const candidate = new CocrutvDaemonServer(core, {
 			host: cfg.daemonHost,
+			bindHosts: cfg.daemonBindHosts.length > 0 ? cfg.daemonBindHosts : undefined,
 			port: cfg.daemonPort,
 			token: cfg.daemonToken,
 		});
@@ -447,16 +450,22 @@ export function activate(context: vscode.ExtensionContext) {
 
 	function buildSupervision(): PanelSupervisionData {
 		const combined = core.getCombinedState();
-		const agents = core.agents.listAgents(true);
+		const agents = core.agents.listActiveAgents();
+		const historicalPage = core.agents.listHistoricalAgents({ limit: 100, offset: 0 });
+		const agentSummary = core.agents.getAgentSummary();
 		const locks = core.locks.listActiveLocks();
 		const availableModels = collectAvailableModels(combined);
 		const workspaceRoot = getWorkspaceRoot();
 		const policy = loadEffectivePolicy({ workspaceRoot });
 		const profiles = loadKitCatalog(policy.externalKitPackPath || undefined, version);
-		const missions = core.orchestrator.listMissions(30);
-		const approvals = core.orchestrator.listApprovals();
+		const missions = core.orchestrator.listMissions(40);
+		const approvals = core.orchestrator.listApprovals(undefined, 80);
+		const mandates = core.orchestrator.mandates.listMandates('active');
 		return {
 			agents,
+			historicalAgents: historicalPage.items,
+			historicalAgentsTotal: historicalPage.total,
+			agentSummary,
 			locks,
 			kanbanTasks: core.kanban.getCachedTasks(),
 			kanbanConnectors: core.kanban.getConnectorStatus(),
@@ -468,11 +477,13 @@ export function activate(context: vscode.ExtensionContext) {
 			),
 			notifications: core.notifications.list(80),
 			daemonUrl,
+			listeningUrls: daemon ? daemon.getListeningUrls() : daemonUrl ? [daemonUrl] : [],
 			daemonDetached,
 			protection: getProtectionSummary(),
 			availableModels,
 			missions,
 			approvals,
+			mandates,
 			peers: core.peers.listPeers(),
 			peerMessages: core.peers.listMessages({ limit: 30 }),
 			policy,
@@ -853,7 +864,22 @@ export function activate(context: vscode.ExtensionContext) {
 			}
 			applyState();
 		},
-		onDecideApproval: async (approvalId, decision) => {
+		onCloseMission: async (missionId, reason) => {
+			if (!missionId) {
+				return;
+			}
+			const endpoint = `/api/v1/missions/${encodeURIComponent(missionId)}/close`;
+			const remote = await callDetachedDaemon('POST', endpoint, { reason, note: `Closed via VS Code (${reason})` });
+			if (!remote || !remote.ok) {
+				core.orchestrator.closeMission(missionId, {
+					reason,
+					note: `Closed via VS Code (${reason})`,
+					closedBy: 'vscode-human',
+				});
+			}
+			applyState();
+		},
+		onDecideApproval: async (approvalId, decision, opts) => {
 			if (!approvalId) {
 				return;
 			}
@@ -861,6 +887,7 @@ export function activate(context: vscode.ExtensionContext) {
 			const remote = await callDetachedDaemon('POST', endpoint, {
 				decision,
 				autoResume: decision === 'approved',
+				persistAsMandate: Boolean(opts?.persistAsMandate),
 			});
 			if (!remote || !remote.ok) {
 				await core.orchestrator.decideApproval(
@@ -868,9 +895,58 @@ export function activate(context: vscode.ExtensionContext) {
 					decision,
 					undefined,
 					decision === 'approved',
+					{ authority: 'human', actorId: 'vscode-human' },
+					{ persistAsMandate: Boolean(opts?.persistAsMandate) },
 				);
 			}
 			applyState();
+		},
+		onGrantDevMandates: async () => {
+			const repo = getWorkspaceRoot() || '*';
+			const remote = await callDetachedDaemon('POST', '/api/v1/mandates/preset/dev', { repo });
+			if (!remote || !remote.ok) {
+				const presets = buildExampleDevAutonomyMandates(repo);
+				for (const p of presets) {
+					core.orchestrator.mandates.grantMandate(p, { authority: 'human', actorId: 'vscode-human' });
+				}
+			}
+			vscode.window.showInformationMessage(
+				`ASK: Installed configurable Dev/Preprod autonomy mandates for ${repo} (main/prod/release/secrets remain human-only).`,
+			);
+			applyState();
+		},
+		onRevokeMandate: async (mandateId) => {
+			if (!mandateId) {
+				return;
+			}
+			const remote = await callDetachedDaemon('POST', `/api/v1/mandates/${encodeURIComponent(mandateId)}/revoke`, {
+				reason: 'Revoked via VS Code',
+			});
+			if (!remote || !remote.ok) {
+				core.orchestrator.mandates.revokeMandate(
+					mandateId,
+					{ authority: 'human', actorId: 'vscode-human' },
+					'Revoked via VS Code',
+				);
+			}
+			applyState();
+		},
+		onGeneratePairingQr: async () => {
+			const cfg = readConfig();
+			const baseUrl =
+				(daemon?.getListeningUrls().find((u) => !u.includes('127.0.0.1') && !u.includes('localhost'))) ||
+				daemonUrl ||
+				`http://${cfg.daemonHost}:${cfg.daemonPort}`;
+			const bundle = core.tokens.generatePairingBundle({
+				baseUrl,
+				label: 'ASK Android (VS Code paired)',
+				scopes: ['read', 'supervise'],
+				createdBy: 'vscode-human',
+			});
+			await vscode.env.clipboard.writeText(bundle.pairingUri);
+			vscode.window.showInformationMessage(
+				`ASK: Scoped mobile pairing URI (read+supervise, token ${bundle.token.id}) copied to clipboard! Paste it in ASK Android -> Settings.`,
+			);
 		},
 		onSyncProfile: async (profile) => {
 			const workspaceRoot = getWorkspaceRoot();

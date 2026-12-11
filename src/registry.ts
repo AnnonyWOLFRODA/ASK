@@ -25,9 +25,21 @@ export interface ProviderState {
 
 export interface AggregateResult {
 	mode: AggregateMode;
-	/** Null when nothing is connected. */
+	/** Null when nothing is connected or no compatible measurable windows exist. */
 	percent: number | null;
-	contributors: Array<{ id: ProviderId; label: string; percent: number; windowLabel: string }>;
+	/** Explains the window scope basis used for aggregation (avoids misleading cross-window averages). */
+	basis?: string;
+	/** Providers excluded from an average because their window scope or confidence was incompatible. */
+	incompatibleSkipped?: string[];
+	contributors: Array<{
+		id: ProviderId;
+		label: string;
+		percent: number;
+		windowLabel: string;
+		scope?: 'short' | 'long';
+		confidence?: 'verified' | 'estimated' | 'unknown';
+		source?: string;
+	}>;
 }
 
 export interface CombinedState {
@@ -198,6 +210,7 @@ export function aggregate(
 ): AggregateResult {
 	const preference = windowPreference(colorSource);
 	const contributors: AggregateResult['contributors'] = [];
+	const incompatibleSkipped: string[] = [];
 
 	for (const state of states) {
 		if (!state.active || !state.snapshot) {
@@ -205,6 +218,7 @@ export function aggregate(
 		}
 		const measurableWindows = state.snapshot.windows.filter((w) => w.confidence !== 'unknown');
 		if (measurableWindows.length === 0) {
+			incompatibleSkipped.push(`${state.label} (unknown quota)`);
 			continue;
 		}
 		const window = selectWindow(measurableWindows, preference);
@@ -216,26 +230,91 @@ export function aggregate(
 			label: state.label,
 			percent: window.percent,
 			windowLabel: window.label,
+			scope: window.scope,
+			confidence: window.confidence ?? 'verified',
+			source: state.snapshot.source,
 		});
 	}
 
 	if (contributors.length === 0) {
-		return { mode, percent: null, contributors };
+		return { mode, percent: null, contributors, incompatibleSkipped };
 	}
-	const percent =
-		mode === 'max'
-			? Math.max(...contributors.map((c) => c.percent))
-			: contributors.reduce((sum, c) => sum + c.percent, 0) / contributors.length;
 
-	return { mode, percent, contributors };
+	if (mode === 'max') {
+		return {
+			mode,
+			percent: Math.max(...contributors.map((c) => c.percent)),
+			basis: 'Peak pressure across measurable providers',
+			incompatibleSkipped,
+			contributors,
+		};
+	}
+
+	// In `average` mode, NEVER average incompatible window scopes (e.g., 5h rolling vs weekly/monthly).
+	// Average strictly across providers sharing the target scope (`short` or `long`).
+	const targetScope: 'short' | 'long' =
+		preference === 'long'
+			? 'long'
+			: preference === 'short'
+				? 'short'
+				: contributors.some((c) => c.scope === 'short')
+					? 'short'
+					: 'long';
+
+	const compatible = contributors.filter((c) => (c.scope ?? 'short') === targetScope);
+	for (const c of contributors) {
+		if ((c.scope ?? 'short') !== targetScope) {
+			incompatibleSkipped.push(`${c.label} (${c.windowLabel} — incompatible with ${targetScope} window average)`);
+		}
+	}
+	const pool = compatible.length > 0 ? compatible : contributors;
+	const percent = pool.reduce((sum, c) => sum + c.percent, 0) / pool.length;
+
+	return {
+		mode,
+		percent,
+		basis:
+			pool.length === contributors.length
+				? `Average across ${pool.length} ${targetScope}-window provider(s)`
+				: `Average across ${pool.length} ${targetScope}-window provider(s) (${incompatibleSkipped.length} incompatible skipped)`,
+		incompatibleSkipped,
+		contributors,
+	};
 }
+
+const DEFAULT_PROVIDER_SOURCES: Record<ProviderId, string> = {
+	claude: 'Claude OAuth API',
+	codex: 'Codex CLI',
+	antigravity: 'agy usage --json',
+	routatic: 'OpenCode / routatic SQLite',
+	copilot: 'GitHub Copilot API',
+	direct: 'Local API Budget Estimator',
+};
 
 export function buildCombined(
 	registry: ProviderRegistry,
 	modelMappings: CombinedState['modelMappings'],
 	cfg: CoreConfig = loadCoreConfig(),
 ): CombinedState {
-	const states = registry.states();
+	const now = Date.now();
+	const states = registry.states().map((state) => {
+		if (!state.snapshot) {
+			return state;
+		}
+		const fetchedMs = state.snapshot.fetchedAt instanceof Date
+			? state.snapshot.fetchedAt.getTime()
+			: new Date(state.snapshot.fetchedAt).getTime();
+		const freshnessMs = Number.isFinite(fetchedMs) ? Math.max(0, now - fetchedMs) : undefined;
+		return {
+			...state,
+			snapshot: {
+				...state.snapshot,
+				source: state.snapshot.source ?? DEFAULT_PROVIDER_SOURCES[state.id],
+				availability: state.snapshot.availability ?? (state.snapshot.quotaStatus === 'unknown' ? 'unavailable' : 'available'),
+				freshnessMs,
+			},
+		};
+	});
 	let cumulativeTokens = 0;
 	let cumulativeRequests = 0;
 	let fetchedAt: Date | null = null;

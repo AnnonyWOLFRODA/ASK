@@ -1,3 +1,4 @@
+import { execFileSync } from 'child_process';
 import { createHash, randomUUID } from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -5,6 +6,13 @@ import type { AgentCoordinator } from './agentCoordinator';
 import { redactSecrets } from './config';
 import type { LocalLlmBridge } from './localLlmBridge';
 import type { SessionLockEngine } from './lockEngine';
+import {
+	MandateManager,
+	resolveGranularAction,
+	type AuthorizationMandate,
+	type MandateActionKind,
+	type MandateEnvironment,
+} from './mandateManager';
 import type { PeerMessageBus } from './peerBus';
 import {
 	loadEffectivePolicy,
@@ -109,7 +117,10 @@ export type MissionStatus =
 	| 'waiting_approval'
 	| 'completed'
 	| 'failed'
-	| 'cancelled';
+	| 'cancelled'
+	| 'abandoned'
+	| 'superseded'
+	| 'partial_complete';
 
 export type TaskStatus =
 	| 'pending'
@@ -120,6 +131,107 @@ export type TaskStatus =
 	| 'completed'
 	| 'failed'
 	| 'cancelled';
+
+/** Precise failure taxonomy — never conflates process/test/qualification/quota failures with missing adapters. */
+export type TaskFailureCategory =
+	| 'adapter_unavailable'
+	| 'invalid_command'
+	| 'process_failed'
+	| 'test_failed'
+	| 'invalid_contract'
+	| 'parse_error'
+	| 'timeout'
+	| 'quota_exhausted'
+	| 'interrupted'
+	| 'execution_succeeded_unqualified';
+
+export interface ExternalReconciliationRecord {
+	reconciledAt: number;
+	reconciledBy: string;
+	note: string;
+	verifiedCommitSha?: string;
+	verifiedArtifacts?: Array<{ path: string; sha256: string }>;
+	verificationCommand?: string;
+	verificationOutput?: string;
+}
+
+export interface MissionClosureReport {
+	closedAt: number;
+	closedBy: string;
+	closureReason: 'abandoned' | 'superseded' | 'partial_complete';
+	note: string;
+	supersededByMissionId?: string;
+	completedTaskIds: string[];
+	incompleteTaskIds: string[];
+	invalidatedApprovalIds: string[];
+}
+
+export interface ArbitrationActionChoice {
+	id: 'retry' | 'reassign' | 'approve_once' | 'approve_mandate' | 'merge' | 'cancel_attempt' | 'reconcile' | 'reject';
+	label: string;
+	description: string;
+	effect: string;
+}
+
+/** Classifies a task execution or qualification failure into the exact 10-category taxonomy. */
+export function classifyTaskFailure(params: {
+	execRes?: AgentTaskExecutionResult;
+	qualReport?: QualificationRunReport;
+	aborted?: boolean;
+	noAdapterFromStart?: boolean;
+}): { category: TaskFailureCategory; detail: string } {
+	if (params.noAdapterFromStart) {
+		return { category: 'adapter_unavailable', detail: 'No compatible execution adapter detected or available' };
+	}
+	if (params.aborted) {
+		return { category: 'interrupted', detail: 'Task execution was interrupted by pause, cancel, or signal' };
+	}
+	const res = params.execRes;
+	if (res && !res.ok) {
+		const combined = `${res.error ?? ''}\n${res.stderr ?? ''}\n${res.stdout ?? ''}\n${res.summary ?? ''}`.trim();
+		if (res.quotaExhausted || /\b429\b|quota.?exhaust|rate.?limit|insufficient_quota|usage limit/i.test(combined)) {
+			return { category: 'quota_exhausted', detail: res.error || 'Provider quota or rate limit exhausted' };
+		}
+		if (/timed?\s*out|ETIMEDOUT|timeout exceeded/i.test(combined)) {
+			return { category: 'timeout', detail: res.error || 'Task execution exceeded timeout budget' };
+		}
+		if (/ENOENT|command not found|not recognized as an internal or external|empty command|hard policy block|invalid command|unknown flag|unrecognized option/i.test(combined)) {
+			return { category: 'invalid_command', detail: res.error || 'Command or CLI invocation is invalid or blocked' };
+		}
+		if (/JSON\.parse|malformed json|unexpected token|parse error|invalid json/i.test(combined)) {
+			return { category: 'parse_error', detail: res.error || 'Failed to parse structured adapter output' };
+		}
+		if (/SIGINT|SIGTERM|aborted|killed/i.test(combined)) {
+			return { category: 'interrupted', detail: res.error || 'Execution process was interrupted' };
+		}
+		if (/\b(?:\d+\s+failing|FAIL\s+|AssertionError|test(?:s)?\s+failed|npm ERR! Test failed)\b/i.test(combined)) {
+			return { category: 'test_failed', detail: res.error || res.stderr || res.stdout || 'Test suite failed' };
+		}
+		const codeTag = typeof res.exitCode === 'number' ? ` (exit code ${res.exitCode})` : '';
+		return {
+			category: 'process_failed',
+			detail: `${res.error || res.stderr || 'Process execution failed'}${codeTag}`.slice(0, 400),
+		};
+	}
+
+	// Execution returned exit code 0 (execRes.ok === true), inspect qualification results
+	const qual = params.qualReport;
+	if (qual && !qual.passed) {
+		const failed = qual.outcomes.filter((o) => !o.passed);
+		if (failed.some((o) => o.kind === 'contract')) {
+			return { category: 'invalid_contract', detail: qual.summary };
+		}
+		if (failed.some((o) => o.kind === 'test')) {
+			return { category: 'test_failed', detail: qual.summary };
+		}
+		return {
+			category: 'execution_succeeded_unqualified',
+			detail: `Execution exited 0 but qualification did not pass: ${qual.summary}`,
+		};
+	}
+
+	return { category: 'process_failed', detail: 'Unknown task failure' };
+}
 
 export interface TaskContractArtifact {
 	id: string;
@@ -139,6 +251,8 @@ export interface TaskAttemptRecord {
 	assignment: ModelAssignment;
 	sessionId?: string;
 	ok: boolean;
+	exitCode?: number | null;
+	failureCategory?: TaskFailureCategory;
 	summary: string;
 	error?: string;
 	quotaExhausted?: boolean;
@@ -161,6 +275,9 @@ export interface MissionTask {
 	command?: string;
 	/** Sensitive actions declared on this task that require runtime policy check / human approval. */
 	sensitiveActions: SensitiveActionKind[];
+	/** Optional target branch & environment metadata for mandate evaluation. */
+	targetBranch?: string;
+	environment?: MandateEnvironment;
 	/** Optional explicit assignment override (provider / engine / model / effort). */
 	assignmentOverride?: Partial<ModelAssignment>;
 	/** Currently resolved assignment. */
@@ -184,6 +301,8 @@ export interface MissionTask {
 	artifacts: TaskContractArtifact[];
 	logs: string[];
 	lastError?: string;
+	lastFailureCategory?: TaskFailureCategory;
+	externalReconciliation?: ExternalReconciliationRecord;
 	pendingApprovalId?: string;
 	approvedActions: SensitiveActionKind[];
 	grantedApprovals?: GrantedApprovalRecord[];
@@ -197,10 +316,31 @@ export interface MissionApprovalRequest {
 	missionId: string;
 	taskId?: string;
 	kind: SensitiveActionKind | 'arbitration';
+	/** Exact human-readable action identifier (e.g. git_push_work_branch, merge_to_dev, retry_task). */
+	exactAction?: string;
+	/** Actor / agent / orchestrator that initiated the request. */
+	initiator?: string;
 	title: string;
 	prompt: string;
 	reason: string;
+	/** Explicit justification for why this arbitration is needed. */
+	justification?: string;
 	contextSummary: string;
+	repo?: string;
+	branch?: string;
+	targetBranch?: string;
+	environment?: MandateEnvironment;
+	affectedResources?: string[];
+	risksAndConsequences?: string[];
+	alternatives?: string[];
+	acceptEffect?: string;
+	rejectEffect?: string;
+	evidenceLogs?: string[];
+	failureCategory?: TaskFailureCategory;
+	actionChoices?: ArbitrationActionChoice[];
+	/** Whether this approval can optionally be persisted as a revocable mandate. */
+	canPersistAsMandate?: boolean;
+	grantedMandateId?: string;
 	scopeHash?: string;
 	expiresAt?: number;
 	consumedAt?: number;
@@ -216,7 +356,7 @@ export interface MissionApprovalRequest {
 	shouldNotifyUser?: boolean;
 	/** Actor identity that resolved the request. */
 	decidedBy?: string;
-	status: 'pending' | 'approved' | 'rejected' | 'expired';
+	status: 'pending' | 'approved' | 'rejected' | 'expired' | 'superseded' | 'obsolete';
 	decisionNote?: string;
 	createdAt: number;
 	decidedAt?: number;
@@ -263,6 +403,7 @@ export interface MissionRecord {
 	appliedOperationIds?: string[];
 	integration?: IntegrationResult;
 	consolidationSummary?: string;
+	closureReport?: MissionClosureReport;
 	executionModesObserved: ExecutionMode[];
 	createdAt: number;
 	startedAt?: number;
@@ -281,6 +422,8 @@ export interface CreateTaskInput {
 	writeScopes?: string[];
 	command?: string;
 	sensitiveActions?: SensitiveActionKind[];
+	targetBranch?: string;
+	environment?: MandateEnvironment;
 	assignmentOverride?: Partial<ModelAssignment>;
 	qualificationCriteria?: QualificationCriterion[];
 	contractOutputs?: string[];
@@ -650,15 +793,267 @@ export function decomposeObjectiveDeterministically(objective: string): CreateTa
 export class MissionOrchestrator {
 	readonly adapters: AdapterRegistry;
 	readonly isolation: WorkspaceIsolationManager;
+	readonly mandates: MandateManager;
 	private activeControllers = new Map<string, AbortController>();
 	private activeMissionRuns = new Map<string, Promise<MissionRecord>>();
 
 	constructor(private readonly opts: OrchestratorOptions) {
 		this.adapters = opts.adapters ?? new AdapterRegistry();
 		this.isolation = new WorkspaceIsolationManager(opts.lockEngine);
+		this.mandates = new MandateManager(opts.store);
 		if (opts.recoverInterruptedOnInit) {
 			this.recoverInterruptedOnStartup();
 		}
+	}
+
+	/** Returns true if any mission is actively executing right now (used to guard controlled updates/restarts). */
+	hasActiveMissions(): boolean {
+		return this.activeMissionRuns.size > 0 || this.listMissions(50).some((m) => m.status === 'running');
+	}
+
+	/** Invalidates pending approvals for a mission/task as obsolete or superseded when no longer relevant. */
+	invalidatePendingApprovals(
+		missionId: string,
+		taskId: string | undefined,
+		newStatus: 'obsolete' | 'superseded',
+		reason: string,
+	): string[] {
+		const now = Date.now();
+		const invalidated: string[] = [];
+		for (const ap of this.listApprovals('pending', 200)) {
+			if (ap.missionId !== missionId) {
+				continue;
+			}
+			if (taskId && ap.taskId && ap.taskId !== taskId) {
+				continue;
+			}
+			ap.status = newStatus;
+			ap.decidedAt = now;
+			ap.decidedBy = 'system:lifecycle';
+			ap.decisionNote = reason;
+			this.persistApproval(ap);
+			invalidated.push(ap.id);
+		}
+		return invalidated;
+	}
+
+	/**
+	 * Reconciles a task completed externally with verifiable evidence (never falsifies results).
+	 * Requires at least one verifiable proof:
+	 * - `commitSha`: verified via `git cat-file -e <sha>^{commit}` in the workspace repository
+	 * - `artifactPaths`: verified to exist on disk with recorded SHA-256 digests
+	 * - `verificationCommand` or task `qualificationCriteria`: executed & passing (exit code 0)
+	 */
+	async reconcileExternalTask(
+		missionId: string,
+		taskId: string,
+		input: {
+			actorId?: string;
+			note: string;
+			commitSha?: string;
+			artifactPaths?: string[];
+			verificationCommand?: string;
+			runTaskQualification?: boolean;
+		},
+	): Promise<{ mission: MissionRecord; task: MissionTask; reconciliation: ExternalReconciliationRecord }> {
+		const mission = this.getMission(missionId);
+		if (!mission) {
+			throw new Error(`Mission '${missionId}' not found`);
+		}
+		const task = mission.tasks.find((t) => t.id === taskId);
+		if (!task) {
+			throw new Error(`Task '${taskId}' not found in mission '${missionId}'`);
+		}
+		if (task.status === 'completed') {
+			throw new Error(`Task '${taskId}' is already completed`);
+		}
+		if (!input.commitSha && (!input.artifactPaths || input.artifactPaths.length === 0) && !input.verificationCommand && !input.runTaskQualification) {
+			throw new Error(
+				'Cannot reconcile external task without verifiable evidence: provide at least one of commitSha, artifactPaths, verificationCommand, or runTaskQualification=true.',
+			);
+		}
+
+		const workingDir = task.worktreePath && fs.existsSync(task.worktreePath) ? task.worktreePath : mission.workspaceRoot;
+		let verifiedCommitSha: string | undefined;
+		if (input.commitSha) {
+			const sha = input.commitSha.trim();
+			try {
+				const resolved = execFileSync('git', ['rev-parse', '--verify', `${sha}^{commit}`], {
+					cwd: workingDir,
+					encoding: 'utf-8',
+					stdio: ['ignore', 'pipe', 'pipe'],
+				}).trim();
+				verifiedCommitSha = resolved;
+			} catch {
+				throw new Error(`External reconciliation rejected: commit '${sha}' does not exist in Git repository '${workingDir}'.`);
+			}
+		}
+
+		const verifiedArtifacts: Array<{ path: string; sha256: string }> = [];
+		for (const rel of input.artifactPaths ?? []) {
+			const abs = path.isAbsolute(rel) ? rel : path.resolve(workingDir, rel);
+			if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) {
+				throw new Error(`External reconciliation rejected: artifact file '${rel}' not found at '${abs}'.`);
+			}
+			const digest = createHash('sha256').update(fs.readFileSync(abs)).digest('hex');
+			verifiedArtifacts.push({ path: rel, sha256: digest });
+		}
+
+		const policy = this.getPolicy(mission);
+		const enforcer = new PolicyEnforcer(policy);
+		let verificationOutput: string | undefined;
+		let passedVerification = false;
+
+		if (input.verificationCommand) {
+			const check = enforcer.evaluateShellCommand(input.verificationCommand, new Set(), { cwd: workingDir });
+			if (!check.allowed) {
+				throw new Error(`External reconciliation verification command blocked by policy: ${check.reason}`);
+			}
+			const qReport = await runQualificationChecks({
+				iteration: 1,
+				cwd: workingDir,
+				criteria: [{ id: 'ext-verify', kind: 'functional', label: 'External reconciliation check', command: input.verificationCommand }],
+				enforcer,
+				forbidTestWeakening: false,
+				author: { engine: 'external', provider: 'external', sessionId: input.actorId || 'human' },
+			});
+			if (!qReport.passed) {
+				throw new Error(`External reconciliation rejected: verification command failed (${qReport.summary}).`);
+			}
+			verificationOutput = qReport.summary;
+			passedVerification = true;
+		} else if (input.runTaskQualification && task.qualificationCriteria.length > 0) {
+			const qReport = await runQualificationChecks({
+				iteration: 1,
+				cwd: workingDir,
+				criteria: task.qualificationCriteria.filter((c) => c.kind !== 'audit'),
+				enforcer,
+				forbidTestWeakening: false,
+				author: { engine: 'external', provider: 'external', sessionId: input.actorId || 'human' },
+			});
+			if (!qReport.passed) {
+				throw new Error(`External reconciliation rejected: task qualification criteria failed (${qReport.summary}).`);
+			}
+			verificationOutput = qReport.summary;
+			passedVerification = true;
+		}
+
+		const now = Date.now();
+		const reconciliation: ExternalReconciliationRecord = {
+			reconciledAt: now,
+			reconciledBy: input.actorId || 'human',
+			note: input.note.trim() || 'Reconciled with verifiable external evidence',
+			verifiedCommitSha,
+			verifiedArtifacts: verifiedArtifacts.length > 0 ? verifiedArtifacts : undefined,
+			verificationCommand: input.verificationCommand,
+			verificationOutput,
+		};
+
+		task.externalReconciliation = reconciliation;
+		if (verifiedCommitSha) {
+			task.commitSha = verifiedCommitSha;
+		}
+		task.status = 'completed';
+		task.stage = passedVerification ? 'tested' : 'implemented';
+		task.lastError = undefined;
+		task.lastFailureCategory = undefined;
+		task.pendingApprovalId = undefined;
+		task.completedAt = now;
+		task.updatedAt = now;
+		task.logs.push(
+			`[reconciled] Verified external completion by ${reconciliation.reconciledBy}` +
+				(verifiedCommitSha ? ` commit=${verifiedCommitSha.slice(0, 10)}` : '') +
+				(verifiedArtifacts.length > 0 ? ` artifacts=${verifiedArtifacts.length}` : '') +
+				(passedVerification ? ' (verification passed)' : ''),
+		);
+
+		this.invalidatePendingApprovals(mission.id, task.id, 'obsolete', `Task '${task.id}' reconciled externally with verified evidence`);
+		this.opts.store.addDecisionAudit({
+			id: `aud-${randomUUID().slice(0, 10)}`,
+			missionId: mission.id,
+			taskId: task.id,
+			action: 'reconcile_external_task',
+			decidingAuthority: 'human',
+			requestRecipient: 'human',
+			actorId: reconciliation.reconciledBy,
+			outcome: 'approved',
+			escalationDepth: 0,
+			reason: reconciliation.note,
+			notifiedHuman: false,
+			createdAt: now,
+		});
+
+		const stillWaiting = mission.tasks.some((t) => t.status === 'waiting_approval');
+		if (!stillWaiting && (mission.status === 'waiting_approval' || mission.status === 'failed')) {
+			mission.status = mission.tasks.every((t) => t.status === 'completed') ? 'completed' : 'paused';
+			if (mission.status === 'completed') {
+				mission.completedAt = now;
+			}
+		}
+		this.persistMission(mission);
+		this.opts.onEvent?.({ type: 'task_updated', missionId: mission.id, task });
+		return { mission, task, reconciliation };
+	}
+
+	/**
+	 * Cleanly closes an abandoned, superseded, or partially executed mission without ever
+	 * falsifying incomplete tasks as completed. Invalidates pending approvals and releases locks.
+	 */
+	closeMission(
+		missionId: string,
+		input: {
+			reason: 'abandoned' | 'superseded' | 'partial_complete';
+			note?: string;
+			supersededByMissionId?: string;
+			closedBy?: string;
+		},
+	): MissionRecord {
+		const mission = this.getMission(missionId);
+		if (!mission) {
+			throw new Error(`Mission '${missionId}' not found`);
+		}
+		this.activeControllers.get(missionId)?.abort();
+		const now = Date.now();
+		const completedTaskIds: string[] = [];
+		const incompleteTaskIds: string[] = [];
+
+		for (const t of mission.tasks) {
+			if (t.status === 'completed') {
+				completedTaskIds.push(t.id);
+			} else {
+				incompleteTaskIds.push(t.id);
+				if (t.status === 'running' || t.status === 'qualifying' || t.status === 'waiting_approval' || t.status === 'ready') {
+					t.status = 'cancelled';
+					t.pendingApprovalId = undefined;
+					t.updatedAt = now;
+					t.logs.push(`[closed] Mission closed (${input.reason})${input.note ? `: ${input.note}` : ''}`);
+				}
+			}
+			this.opts.lockEngine.releaseAgentLocks(`ask:${mission.id}:${t.id}`);
+		}
+
+		const invStatus = input.reason === 'superseded' ? 'superseded' : 'obsolete';
+		const invalidatedApprovalIds = this.invalidatePendingApprovals(
+			mission.id,
+			undefined,
+			invStatus,
+			`Mission closed as '${input.reason}'${input.supersededByMissionId ? ` (superseded by ${input.supersededByMissionId})` : ''}`,
+		);
+
+		mission.status = input.reason;
+		mission.completedAt = now;
+		mission.closureReport = {
+			closedAt: now,
+			closedBy: input.closedBy || 'human',
+			closureReason: input.reason,
+			note: input.note?.trim() || `Closed cleanly as ${input.reason}`,
+			supersededByMissionId: input.supersededByMissionId,
+			completedTaskIds,
+			incompleteTaskIds,
+			invalidatedApprovalIds,
+		};
+		this.persistMission(mission);
+		return mission;
 	}
 
 	private getPolicy(mission: Pick<MissionRecord, 'workspaceRoot' | 'policyOverride'>): AskPolicyConfig {
@@ -767,6 +1162,8 @@ export class MissionOrchestrator {
 			writeScopes: t.writeScopes ?? [],
 			command: t.command,
 			sensitiveActions: t.sensitiveActions ?? [],
+			targetBranch: t.targetBranch,
+			environment: t.environment,
 			assignmentOverride: t.assignmentOverride,
 			qualificationCriteria: t.qualificationCriteria ?? [],
 			contractOutputs: t.contractOutputs ?? [],
@@ -1193,7 +1590,7 @@ export class MissionOrchestrator {
 	}
 
 	listApprovals(
-		status?: 'pending' | 'approved' | 'rejected' | 'expired',
+		status?: 'pending' | 'approved' | 'rejected' | 'expired' | 'superseded' | 'obsolete',
 		limit = 100,
 	): MissionApprovalRequest[] {
 		this.expireStaleApprovals();
@@ -1233,6 +1630,12 @@ export class MissionOrchestrator {
 			task.lastError = undefined;
 			task.pendingApprovalId = undefined;
 		}
+		this.invalidatePendingApprovals(
+			missionId,
+			taskId,
+			'superseded',
+			`Task reassigned to ${JSON.stringify(task.assignmentOverride)}`,
+		);
 		task.logs.push(`[reassign] Task reassigned to ${JSON.stringify(task.assignmentOverride)}`);
 		task.updatedAt = Date.now();
 		if (mission.status === 'failed' || mission.status === 'waiting_approval') {
@@ -1378,7 +1781,8 @@ export class MissionOrchestrator {
 
 	/**
 	 * Resolves an approval/arbitration request (enforcing decidingAuthority, anti-privilege-escalation,
-	 * TTL expiration, and scope binding) and optionally resumes the blocked mission.
+	 * TTL expiration, and scope binding), optionally persisting a revocable mandate on explicit human consent,
+	 * and optionally resuming the blocked mission.
 	 */
 	async decideApproval(
 		approvalId: string,
@@ -1386,7 +1790,14 @@ export class MissionOrchestrator {
 		note?: string,
 		autoResume = false,
 		actor: ApprovalActorContext = { authority: 'human', actorId: 'human-operator' },
-	): Promise<{ approval: MissionApprovalRequest; mission: MissionRecord | null }> {
+		options: {
+			persistAsMandate?: boolean;
+			mandateName?: string;
+			mandateDurationMs?: number | null;
+			targetBranchPattern?: string;
+			environment?: MandateEnvironment;
+		} = {},
+	): Promise<{ approval: MissionApprovalRequest; mission: MissionRecord | null; grantedMandate?: AuthorizationMandate }> {
 		const raw = this.opts.store.getMissionApprovalJson(approvalId);
 		if (!raw) {
 			throw new Error(`Approval '${approvalId}' not found`);
@@ -1487,6 +1898,36 @@ export class MissionOrchestrator {
 			throw new Error(`Approval '${approvalId}' expired at ${new Date(approval.expiresAt).toISOString()}`);
 		}
 
+		let grantedMandate: AuthorizationMandate | undefined;
+		if (decision === 'approved' && options.persistAsMandate && approval.kind !== 'arbitration') {
+			const granularAction = resolveGranularAction(
+				(approval.exactAction as MandateActionKind | undefined) ?? approval.kind,
+				{
+					targetBranch: options.targetBranchPattern ?? approval.targetBranch,
+					environment: options.environment ?? approval.environment,
+				},
+			);
+			grantedMandate = this.mandates.grantMandate(
+				{
+					name: options.mandateName || `Persistent mandate: ${granularAction} (${approval.repo || '*'})`,
+					granteeIdentity: '*',
+					granteeRole: '*',
+					actions: [granularAction],
+					resources: approval.affectedResources && approval.affectedResources.length > 0 ? approval.affectedResources : ['*'],
+					repo: approval.repo || '*',
+					sourceBranchPattern: approval.branch ? 'ask/*' : '*',
+					targetBranchPattern: options.targetBranchPattern ?? approval.targetBranch ?? '*',
+					environment: options.environment ?? approval.environment ?? 'dev',
+					durationMs: options.mandateDurationMs ?? null,
+					consentSummary:
+						note ||
+						`Persisted from human approval ${approval.id} for action '${granularAction}' on repo='${approval.repo || '*'}'`,
+				},
+				{ authority: actor.authority, actorId: actor.actorId },
+			);
+			approval.grantedMandateId = grantedMandate.id;
+		}
+
 		approval.status = decision;
 		approval.decisionNote = note;
 		approval.decidedAt = now;
@@ -1563,11 +2004,54 @@ export class MissionOrchestrator {
 			this.persistMission(mission);
 		}
 
+		if (grantedMandate) {
+			// Supersede any other pending approvals on the same mission now covered by the persistent mandate
+			const otherPending = this.listApprovals('pending', 200).filter(
+				(a) => a.id !== approval.id && a.missionId === approval.missionId && a.kind !== 'arbitration',
+			);
+			for (const other of otherPending) {
+				if (other.kind === 'arbitration') {
+					continue;
+				}
+				const check = this.mandates.evaluate({
+					action: (other.exactAction as MandateActionKind | undefined) ?? other.kind,
+					actorIdentity: other.initiator || 'orchestrator',
+					actorRole: 'orchestrator',
+					resources: other.affectedResources && other.affectedResources.length > 0 ? other.affectedResources : [other.taskId || '*'],
+					repo: other.repo || mission?.workspaceRoot,
+					sourceBranch: other.branch,
+					targetBranch: other.targetBranch,
+					environment: other.environment,
+					missionId: other.missionId,
+					taskId: other.taskId,
+				});
+				if (check.authorized) {
+					other.status = 'superseded';
+					other.decidedAt = now;
+					other.decisionNote = `Covered by persistent mandate ${grantedMandate.id}`;
+					other.grantedMandateId = grantedMandate.id;
+					this.persistApproval(other);
+					if (mission && other.taskId) {
+						const otherTask = mission.tasks.find((t) => t.id === other.taskId);
+						if (otherTask && otherTask.status === 'waiting_approval') {
+							otherTask.pendingApprovalId = undefined;
+							otherTask.status = 'ready';
+							otherTask.logs.push(`[mandate] Unblocked by newly granted persistent mandate ${grantedMandate.id}`);
+							otherTask.updatedAt = now;
+						}
+					}
+				}
+			}
+			if (mission) {
+				this.persistMission(mission);
+			}
+		}
+
 		if (autoResume && decision === 'approved' && mission) {
 			const updated = await this.runMission(mission.id);
-			return { approval, mission: updated };
+			return { approval, mission: updated, grantedMandate };
 		}
-		return { approval, mission };
+		return { approval, mission, grantedMandate };
 	}
 
 	/** Gracefully pauses a running mission: aborts in-flight subprocesses and keeps completed tasks intact. */
@@ -1614,6 +2098,7 @@ export class MissionOrchestrator {
 			}
 		}
 		mission.status = 'cancelled';
+		this.invalidatePendingApprovals(missionId, undefined, 'obsolete', 'Mission cancelled by user');
 		this.persistMission(mission);
 		return mission;
 	}
@@ -1637,7 +2122,13 @@ export class MissionOrchestrator {
 		if (!mission) {
 			throw new Error(`Mission '${missionId}' not found`);
 		}
-		if (mission.status === 'completed' || mission.status === 'cancelled') {
+		if (
+			mission.status === 'completed' ||
+			mission.status === 'cancelled' ||
+			mission.status === 'abandoned' ||
+			mission.status === 'superseded' ||
+			mission.status === 'partial_complete'
+		) {
 			return mission;
 		}
 
@@ -1888,13 +2379,40 @@ export class MissionOrchestrator {
 			);
 		};
 
-		// 1. Runtime Policy & Human Approval Gate (enforced in code, scoped, expiring, single-use!)
+		// 1. Runtime Policy, Persistent Mandates & Human Approval Gate
+		const checkMandateForAction = (act: SensitiveActionKind): AuthorizationMandate | null => {
+			const evalMandate = this.mandates.evaluate({
+				actorIdentity: agentId,
+				actorRole: task.role,
+				action: act,
+				resources: task.writeScopes,
+				repo: mission.workspaceRoot,
+				sourceBranch: task.branchName,
+				targetBranch: task.targetBranch,
+				environment: task.environment,
+				qualificationPassed: true,
+				missionId: mission.id,
+				taskId: task.id,
+			});
+			if (evalMandate.authorized && evalMandate.mandate) {
+				task.logs.push(
+					`[mandate] Authorized '${act}' via persistent mandate '${evalMandate.mandate.name}' (${evalMandate.mandate.id}) — no human prompt needed`,
+				);
+				return evalMandate.mandate;
+			}
+			return null;
+		};
+
 		const sensitiveChecks: Array<{ action: SensitiveActionKind; reason: string; scopeHash: string }> = [];
 		for (const act of task.sensitiveActions) {
 			const grant = findActiveGrant(act);
 			if (grant) {
 				activeApprovedSet.add(act);
 				matchedGrantsToConsume.push(grant);
+				continue;
+			}
+			if (checkMandateForAction(act)) {
+				activeApprovedSet.add(act);
 				continue;
 			}
 			const evalRes = enforcer.evaluateAction(act, activeApprovedSet);
@@ -1912,13 +2430,15 @@ export class MissionOrchestrator {
 			}
 		}
 		if (task.command) {
-			// Check if any action required by the command has a matching active grant
+			// Check if any action required by the command has a matching active grant or persistent mandate
 			const probeEval = enforcer.evaluateShellCommand(task.command, new Set(), { cwd: mission.workspaceRoot });
 			if (!probeEval.allowed && probeEval.requiresApproval && probeEval.matchedAction) {
 				const grant = findActiveGrant(probeEval.matchedAction);
 				if (grant) {
 					activeApprovedSet.add(probeEval.matchedAction);
 					matchedGrantsToConsume.push(grant);
+				} else if (checkMandateForAction(probeEval.matchedAction)) {
+					activeApprovedSet.add(probeEval.matchedAction);
 				}
 			}
 			const cmdEval = enforcer.evaluateShellCommand(task.command, activeApprovedSet, {
@@ -1927,6 +2447,7 @@ export class MissionOrchestrator {
 			if (!cmdEval.allowed) {
 				if (!cmdEval.requiresApproval) {
 					task.status = 'failed';
+					task.lastFailureCategory = 'invalid_command';
 					task.lastError = cmdEval.reason;
 					task.logs.push(`[policy] Hard blocked: ${cmdEval.reason}`);
 					task.updatedAt = Date.now();
@@ -1955,17 +2476,74 @@ export class MissionOrchestrator {
 				requestedWriteScopes: task.writeScopes,
 				escalatedFrom: 'orchestrator',
 			});
+			const granularAction = resolveGranularAction(gate.action, {
+				targetBranch: task.targetBranch,
+				environment: task.environment,
+			});
+			const canPersist =
+				task.environment !== 'prod' &&
+				!(task.targetBranch && /^(?:main|master|production|prod)$/i.test(task.targetBranch)) &&
+				granularAction !== 'merge_to_main' &&
+				granularAction !== 'release_publish' &&
+				granularAction !== 'credential_access' &&
+				granularAction !== 'destructive_fs';
 			const approval: MissionApprovalRequest = {
 				id: `appr-${randomUUID().slice(0, 8)}`,
 				missionId: mission.id,
 				taskId: task.id,
 				kind: gate.action,
-				title: `Approval Required: ${task.title}`,
-				prompt: `Approve sensitive action '${gate.action}' for task '${task.id}' (${task.title})?`,
+				exactAction: granularAction,
+				initiator: agentId,
+				title: `Approve ${granularAction}: ${task.title}`,
+				prompt: `Allow '${granularAction}' for task '${task.id}' (${task.title}) on repo '${path.basename(mission.workspaceRoot)}'?`,
 				reason: gate.reason,
+				justification: `Task '${task.id}' (${task.role}) requires '${granularAction}' which is not covered by an active persistent mandate.`,
 				contextSummary: enforcer.sanitizeText(
 					`Mission: ${mission.title}\nTask: ${task.description}${task.command ? `\nCommand: ${task.command}` : ''}`,
 				),
+				repo: mission.workspaceRoot,
+				branch: task.branchName,
+				targetBranch: task.targetBranch,
+				environment: task.environment ?? 'local',
+				affectedResources: task.writeScopes.length > 0 ? task.writeScopes : ['workspace'],
+				risksAndConsequences: [
+					`Executes sensitive action '${granularAction}'${task.targetBranch ? ` targeting branch '${task.targetBranch}'` : ''}.`,
+					task.command ? `Command: ${enforcer.sanitizeText(task.command).slice(0, 180)}` : 'Delegated agent operation inside task worktree.',
+				],
+				alternatives: [
+					'Approve once (scoped single-use grant with TTL)',
+					...(canPersist ? [`Approve & create persistent revocable mandate for '${granularAction}'`] : []),
+					'Reject and cancel this task',
+					'Complete manually outside ASK and reconcile with verifiable commit/artifact proof',
+				],
+				acceptEffect: `Grants single-use scoped authorization for '${granularAction}' and resumes task '${task.id}'.`,
+				rejectEffect: `Blocks '${granularAction}' and cancels task '${task.id}' without modifying protected targets.`,
+				evidenceLogs: task.logs.slice(-12),
+				canPersistAsMandate: canPersist,
+				actionChoices: [
+					{
+						id: 'approve_once',
+						label: 'Approve once',
+						description: `Grant single-use scoped approval for '${granularAction}' (expires in ${Math.round(ttlMs / 60000)}m)`,
+						effect: 'Task resumes once; future identical actions will ask again.',
+					},
+					...(canPersist
+						? [
+								{
+									id: 'approve_mandate' as const,
+									label: 'Approve & grant persistent mandate',
+									description: `Create a revocable mandate for '${granularAction}' on '${path.basename(mission.workspaceRoot)}'`,
+									effect: 'Task resumes and future matching operations proceed autonomously until revoked.',
+								},
+							]
+						: []),
+					{
+						id: 'reject',
+						label: 'Reject & cancel task',
+						description: 'Deny this action and cancel the task',
+						effect: 'Action is never executed; mission stops at this branch.',
+					},
+				],
 				scopeHash: gate.scopeHash,
 				expiresAt: now + ttlMs,
 				decidingAuthority: routing.decidingAuthority,
@@ -2089,38 +2667,57 @@ export class MissionOrchestrator {
 		const qualificationReports: QualificationRunReport[] = [];
 		let fixFeedback: string | undefined;
 		let lastSessionId: string | undefined;
+		let lastClassifiedFailure: { category: TaskFailureCategory; detail: string } | null = null;
 		const maxTotalAttempts = Math.max(1, policy.budgets.maxTaskRetries + policy.budgets.maxQualificationIterations);
+
+		const findFirstAvailableCandidate = async (
+			exclude: Set<string>,
+		): Promise<ModelAssignment | null> => {
+			const cands = resolveAssignmentCandidates({
+				policy,
+				role: task.role,
+				complexity: task.complexity,
+				requiredCapabilities: task.requiredCapabilities,
+				override: task.assignmentOverride,
+				excludeEngines: exclude,
+				providerQuotaPercent: this.opts.getProviderQuotaPercent?.() ?? {},
+			});
+			for (const cand of cands) {
+				const adp = this.adapters.get(cand.engine);
+				if (adp && (await adp.detect(policy.engines[cand.engine])).available) {
+					return cand;
+				}
+			}
+			return null;
+		};
 
 		try {
 			for (let attemptIdx = 1; attemptIdx <= maxTotalAttempts; attemptIdx++) {
 				if (signal.aborted) {
 					task.status = 'ready';
+					task.lastFailureCategory = 'interrupted';
 					task.lastError = 'Aborted by pause/cancel';
 					this.persistMission(mission);
 					return;
 				}
 
-				const candidates = resolveAssignmentCandidates({
-					policy,
-					role: task.role,
-					complexity: task.complexity,
-					requiredCapabilities: task.requiredCapabilities,
-					override: task.assignmentOverride,
-					excludeEngines: excludedEngines,
-					providerQuotaPercent: this.opts.getProviderQuotaPercent?.() ?? {},
-				});
-
-				let selected: ModelAssignment | null = null;
-				for (const cand of candidates) {
-					const adp = this.adapters.get(cand.engine);
-					if (adp && (await adp.detect(policy.engines[cand.engine])).available) {
-						selected = cand;
-						break;
-					}
-				}
+				const selected = await findFirstAvailableCandidate(excludedEngines);
 				if (!selected) {
+					// NEVER mask a real process/test/qualification/quota failure as "No available execution adapter"!
+					if (lastClassifiedFailure) {
+						task.lastFailureCategory = lastClassifiedFailure.category;
+						this.escalateTaskToHuman(
+							mission,
+							task,
+							agentId,
+							`[${lastClassifiedFailure.category}] ${lastClassifiedFailure.detail}`,
+							lastClassifiedFailure.category,
+						);
+						return;
+					}
 					const reason = `No available execution adapter for task '${task.id}' (role=${task.role}, tried=${Array.from(excludedEngines).join(',') || 'none'})`;
-					this.escalateTaskToHuman(mission, task, agentId, reason);
+					task.lastFailureCategory = 'adapter_unavailable';
+					this.escalateTaskToHuman(mission, task, agentId, reason, 'adapter_unavailable');
 					return;
 				}
 
@@ -2249,6 +2846,9 @@ export class MissionOrchestrator {
 				}
 
 				if (!execRes.ok) {
+					const classified = classifyTaskFailure({ execRes, aborted: signal.aborted });
+					lastClassifiedFailure = classified;
+					task.lastFailureCategory = classified.category;
 					task.attempts.push({
 						attemptNumber: task.attempts.length + 1,
 						startedAt: execStarted,
@@ -2257,6 +2857,8 @@ export class MissionOrchestrator {
 						assignment: selected,
 						sessionId: execRes.sessionId,
 						ok: false,
+						exitCode: execRes.exitCode,
+						failureCategory: classified.category,
 						summary: execRes.summary,
 						error: execRes.error,
 						quotaExhausted: execRes.quotaExhausted,
@@ -2264,13 +2866,38 @@ export class MissionOrchestrator {
 						costUsd: execRes.costUsd,
 						filesModified,
 					});
-					task.lastError = execRes.error || 'Execution failed';
-					task.logs.push(`[attempt ${attemptIdx}] Failed on ${selected.engine}: ${task.lastError}`);
+					task.lastError = execRes.error || classified.detail;
+					task.logs.push(`[attempt ${attemptIdx}] [${classified.category}] Failed on ${selected.engine}: ${classified.detail}`);
 
-					// Fallback immediately to next provider/engine on quota exhaustion or failure after retry
-					if (execRes.quotaExhausted || attemptIdx >= Math.max(1, policy.budgets.maxTaskRetries)) {
-						excludedEngines.add(selected.engine);
-						lastSessionId = undefined;
+					// Invalid commands should escalate directly rather than blindly falling back across LLMs
+					if (classified.category === 'invalid_command') {
+						this.escalateTaskToHuman(mission, task, agentId, classified.detail, 'invalid_command');
+						return;
+					}
+					if (classified.category === 'interrupted') {
+						task.status = 'ready';
+						this.persistMission(mission);
+						return;
+					}
+
+					// Check whether a real fallback adapter exists before excluding the current engine
+					const shouldTryFallback =
+						classified.category === 'quota_exhausted' ||
+						attemptIdx >= Math.max(1, policy.budgets.maxTaskRetries);
+					if (shouldTryFallback) {
+						const nextAlternative = await findFirstAvailableCandidate(
+							new Set([...excludedEngines, selected.engine]),
+						);
+						if (nextAlternative) {
+							excludedEngines.add(selected.engine);
+							lastSessionId = undefined;
+							task.logs.push(
+								`[fallback] Switching from ${selected.engine} to ${nextAlternative.engine} (${classified.category})`,
+							);
+						} else if (classified.category === 'quota_exhausted' || attemptIdx >= maxTotalAttempts) {
+							this.escalateTaskToHuman(mission, task, agentId, classified.detail, classified.category);
+							return;
+						}
 					}
 					fixFeedback = execRes.error || execRes.stderr || execRes.summary;
 					this.persistMission(mission);
@@ -2304,6 +2931,11 @@ export class MissionOrchestrator {
 					task.logs.push(`[qualification] ${qualReport.summary}`);
 				}
 
+				const qualFailure =
+					qualReport && !qualReport.passed
+						? classifyTaskFailure({ execRes, qualReport })
+						: null;
+
 				task.attempts.push({
 					attemptNumber: task.attempts.length + 1,
 					startedAt: execStarted,
@@ -2312,6 +2944,8 @@ export class MissionOrchestrator {
 					assignment: selected,
 					sessionId: execRes.sessionId,
 					ok: !qualReport || qualReport.passed,
+					exitCode: execRes.exitCode,
+					failureCategory: qualFailure?.category,
 					summary: execRes.summary,
 					error: qualReport && !qualReport.passed ? qualReport.summary : undefined,
 					tokensUsed: execRes.tokensUsed,
@@ -2320,16 +2954,15 @@ export class MissionOrchestrator {
 					qualification: qualReport,
 				});
 
-				if (qualReport && !qualReport.passed) {
-					const remainingFallback = resolveAssignmentCandidates({
-						policy,
-						role: task.role,
-						complexity: task.complexity,
-						requiredCapabilities: task.requiredCapabilities,
-						override: task.assignmentOverride,
-						excludeEngines: new Set([...excludedEngines, selected.engine]),
-						providerQuotaPercent: this.opts.getProviderQuotaPercent?.() ?? {},
-					}).length > 0;
+				if (qualReport && !qualReport.passed && qualFailure) {
+					lastClassifiedFailure = qualFailure;
+					task.lastFailureCategory = qualFailure.category;
+					task.lastError = qualFailure.detail;
+
+					const nextAlternative = await findFirstAvailableCandidate(
+						new Set([...excludedEngines, selected.engine]),
+					);
+					const remainingFallback = Boolean(nextAlternative);
 
 					const escalation = decideQualificationEscalation({
 						reports: qualificationReports,
@@ -2344,10 +2977,10 @@ export class MissionOrchestrator {
 						.concat(qualReport.integrityViolations.map((v) => `[integrity] ${v.detail}`))
 						.join('\n\n');
 
-					if (escalation === 'fallback_model') {
+					if (escalation === 'fallback_model' && nextAlternative) {
 						excludedEngines.add(selected.engine);
 						lastSessionId = undefined;
-						task.logs.push(`[escalation] Switching from ${selected.engine} to fallback provider/model`);
+						task.logs.push(`[escalation] Switching from ${selected.engine} to ${nextAlternative.engine} (${qualFailure.category})`);
 						this.persistMission(mission);
 						continue;
 					}
@@ -2356,7 +2989,8 @@ export class MissionOrchestrator {
 							mission,
 							task,
 							agentId,
-							`Qualification failed without progress after ${qualificationReports.length} iteration(s): ${qualReport.summary}`,
+							`[${qualFailure.category}] Qualification failed after ${qualificationReports.length} iteration(s) (process exited 0): ${qualReport.summary}`,
+							qualFailure.category,
 						);
 						return;
 					}
@@ -2422,6 +3056,7 @@ export class MissionOrchestrator {
 				task,
 				agentId,
 				`Task '${task.id}' exhausted maximum attempts (${maxTotalAttempts}): ${task.lastError || 'unknown error'}`,
+				lastClassifiedFailure?.category,
 			);
 		} finally {
 			this.isolation.releaseTaskLocks(wsCtx, agentId);
@@ -2518,6 +3153,7 @@ export class MissionOrchestrator {
 		task: MissionTask,
 		agentId: string,
 		reason: string,
+		failureCategory?: TaskFailureCategory,
 	): void {
 		const now = Date.now();
 		const policy = this.getPolicy(mission);
@@ -2527,17 +3163,81 @@ export class MissionOrchestrator {
 			escalatedFrom: 'orchestrator',
 			blocking: true,
 		});
+		const category = failureCategory ?? task.lastFailureCategory;
+		const titleByCategory: Record<TaskFailureCategory, string> = {
+			adapter_unavailable: `Adapter Unavailable: ${task.title}`,
+			invalid_command: `Invalid Command: ${task.title}`,
+			process_failed: `Process Failed: ${task.title}`,
+			test_failed: `Tests Failed: ${task.title}`,
+			invalid_contract: `Contract Validation Failed: ${task.title}`,
+			parse_error: `Output Parsing Error: ${task.title}`,
+			timeout: `Execution Timeout: ${task.title}`,
+			quota_exhausted: `Provider Quota Exhausted: ${task.title}`,
+			interrupted: `Task Interrupted: ${task.title}`,
+			execution_succeeded_unqualified: `Unqualified Output (Exit 0): ${task.title}`,
+		};
+		const exactAction = category ? `resolve_${category}` : 'resolve_task_blocker';
 		const approval: MissionApprovalRequest = {
 			id: `arb-${randomUUID().slice(0, 8)}`,
 			missionId: mission.id,
 			taskId: task.id,
 			kind: 'arbitration',
-			title: `Human Arbitration Needed: ${task.title}`,
-			prompt: `Task '${task.id}' needs human arbitration. Approve to retry, reject to cancel, or reassign to another model.`,
+			exactAction,
+			initiator: agentId,
+			title: category ? titleByCategory[category] : `Human Arbitration Needed: ${task.title}`,
+			prompt: `Task '${task.id}' blocked (${category || 'blocker'}): ${reason.slice(0, 260)}`,
 			reason,
+			justification: `Autonomous recovery exhausted after ${task.attempts.length} attempt(s) for task '${task.id}' (${task.role}).`,
 			contextSummary: redactSecrets(
-				`Attempts: ${task.attempts.length}\nLast error: ${task.lastError || reason}`,
+				`Category: ${category || 'unspecified'}\nAttempts: ${task.attempts.length}\nEngine: ${task.assigned?.engine || 'none'}\nLast error: ${task.lastError || reason}`,
 			),
+			repo: mission.workspaceRoot,
+			branch: task.branchName,
+			targetBranch: task.targetBranch,
+			environment: task.environment ?? 'local',
+			affectedResources: task.filesModified.length > 0 ? task.filesModified : task.writeScopes,
+			risksAndConsequences: [
+				`Downstream tasks depending on '${task.id}' remain blocked until resolved or reconciled.`,
+				category === 'execution_succeeded_unqualified'
+					? 'Execution returned exit code 0 but failed qualification — do not force-complete without verified proof.'
+					: `Last attempt ended with '${category || 'error'}' on ${task.assigned?.engine || 'adapter'}.`,
+			],
+			alternatives: [
+				'Retry this task (approve arbitration)',
+				'Reassign task to another provider/model/engine',
+				'Fix externally and reconcile with verifiable commit SHA / verification command',
+				'Reject to cancel this task (or close mission cleanly)',
+			],
+			acceptEffect: `Re-queues task '${task.id}' as ready for a fresh attempt.`,
+			rejectEffect: `Cancels task '${task.id}' and stops dependent branches.`,
+			evidenceLogs: task.logs.slice(-15),
+			failureCategory: category,
+			actionChoices: [
+				{
+					id: 'retry',
+					label: 'Retry task',
+					description: 'Re-queue this task for another execution attempt',
+					effect: 'Resets task to ready; preserves completed upstream tasks.',
+				},
+				{
+					id: 'reassign',
+					label: 'Reassign provider / model',
+					description: 'Switch this task to a different engine or model before retrying',
+					effect: 'Updates task assignment override and re-runs cleanly.',
+				},
+				{
+					id: 'reconcile',
+					label: 'Reconcile external completion',
+					description: 'Provide a verified Git commit SHA, artifacts, or passing check command',
+					effect: 'Marks task completed ONLY after proof verification succeeds.',
+				},
+				{
+					id: 'cancel_attempt',
+					label: 'Cancel task',
+					description: 'Reject and cancel this task without falsifying its outcome',
+					effect: 'Task becomes cancelled; mission can be closed cleanly.',
+				},
+			],
 			expiresAt: now + Math.max(10, policy.security.approvalTtlMs ?? 30 * 60 * 1000),
 			decidingAuthority: 'human',
 			requestRecipient: 'human',
