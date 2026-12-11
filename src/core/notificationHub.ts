@@ -361,6 +361,67 @@ export class NotificationHub {
 		return count;
 	}
 
+	/**
+	 * Refreshes an existing active alert in-place (updating its message, payload, updatedAt, updateCount)
+	 * WITHOUT emitting a duplicate intrusive desktop/ntfy/Android notification.
+	 */
+	refreshByDedupKey(
+		dedupKey: string,
+		updates: { title?: string; message?: string; payload?: Record<string, unknown> },
+		now = Date.now(),
+	): StoredNotification | null {
+		if (!dedupKey) {
+			return null;
+		}
+		if (this.store) {
+			return this.store.updateNotificationByDedupKey(dedupKey, updates);
+		}
+		const target = this.memNotifications.find((n) => n.dedupKey === dedupKey && !n.resolvedAt);
+		if (!target) {
+			return null;
+		}
+		if (updates.title !== undefined) {
+			target.title = updates.title;
+		}
+		if (updates.message !== undefined) {
+			target.message = updates.message;
+		}
+		if (updates.payload !== undefined) {
+			target.payload = { ...(target.payload ?? {}), ...updates.payload };
+		}
+		target.updatedAt = now;
+		target.updateCount = (target.updateCount ?? 1) + 1;
+		return target;
+	}
+
+	/** Marks an active alert matching `dedupKey` as resolved (preserving full history without noisy push). */
+	resolveByDedupKey(
+		dedupKey: string,
+		resolvedMessage?: string,
+		now = Date.now(),
+	): StoredNotification | null {
+		if (!dedupKey) {
+			return null;
+		}
+		this.lastByDedup.delete(dedupKey);
+		if (this.store) {
+			return this.store.updateNotificationByDedupKey(dedupKey, {
+				message: resolvedMessage,
+				resolvedAt: now,
+			});
+		}
+		const target = this.memNotifications.find((n) => n.dedupKey === dedupKey && !n.resolvedAt);
+		if (!target) {
+			return null;
+		}
+		if (resolvedMessage) {
+			target.message = resolvedMessage;
+		}
+		target.resolvedAt = now;
+		target.updatedAt = now;
+		return target;
+	}
+
 	async emit(input: EmitNotificationInput, now = Date.now()): Promise<StoredNotification | null> {
 		const cfg = this.getConfig();
 		const pol = {

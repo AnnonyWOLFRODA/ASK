@@ -33,6 +33,22 @@ export interface StoredFinding {
 	createdAt: number;
 }
 
+export type ApiTokenScope = 'read' | 'supervise' | 'approve' | 'admin';
+
+export interface StoredApiToken {
+	id: string;
+	label: string;
+	tokenHash: string;
+	tokenPrefix: string;
+	scopes: ApiTokenScope[];
+	allowedActions?: string[];
+	createdBy: string;
+	createdAt: number;
+	expiresAt: number | null;
+	revokedAt?: number;
+	lastUsedAt?: number;
+}
+
 export interface StoredNotification {
 	id: string;
 	kind: string;
@@ -41,6 +57,9 @@ export interface StoredNotification {
 	message: string;
 	dedupKey?: string;
 	createdAt: number;
+	updatedAt?: number;
+	updateCount?: number;
+	resolvedAt?: number;
 	acked: boolean;
 	payload?: Record<string, unknown>;
 }
@@ -117,6 +136,8 @@ interface JsonFallbackState {
 	peerDirectory: Record<string, { alias?: string; json: string; updatedAt: number }>;
 	peerMessages: Array<{ id: string; fromId: string; toId: string; deliveryStage: string; json: string; createdAt: number }>;
 	decisionAudits: DecisionAuditRecord[];
+	mandates: Record<string, { status: string; json: string; updatedAt: number }>;
+	apiTokens: Record<string, StoredApiToken>;
 }
 
 function emptyJsonState(): JsonFallbackState {
@@ -134,6 +155,8 @@ function emptyJsonState(): JsonFallbackState {
 		peerDirectory: {},
 		peerMessages: [],
 		decisionAudits: [],
+		mandates: {},
+		apiTokens: {},
 	};
 }
 
@@ -292,6 +315,29 @@ export class StateStore {
 						ON decision_audit(created_at DESC);
 					CREATE INDEX IF NOT EXISTS idx_peer_messages_to
 						ON peer_messages(to_id, created_at DESC);
+					CREATE TABLE IF NOT EXISTS mandates (
+						id TEXT PRIMARY KEY,
+						status TEXT NOT NULL,
+						json TEXT NOT NULL,
+						updated_at INTEGER NOT NULL
+					);
+					CREATE INDEX IF NOT EXISTS idx_mandates_status
+						ON mandates(status, updated_at DESC);
+					CREATE TABLE IF NOT EXISTS api_tokens (
+						id TEXT PRIMARY KEY,
+						label TEXT NOT NULL,
+						token_hash TEXT UNIQUE NOT NULL,
+						token_prefix TEXT NOT NULL,
+						scopes_json TEXT NOT NULL,
+						allowed_actions_json TEXT,
+						created_by TEXT NOT NULL,
+						created_at INTEGER NOT NULL,
+						expires_at INTEGER,
+						revoked_at INTEGER,
+						last_used_at INTEGER
+					);
+					CREATE INDEX IF NOT EXISTS idx_api_tokens_hash
+						ON api_tokens(token_hash);
 				`);
 				if (this.dbPath !== ':memory:') {
 					try {
@@ -928,17 +974,25 @@ export class StateStore {
 			return this.db
 				.prepare('SELECT * FROM notifications ORDER BY created_at DESC LIMIT ?')
 				.all(limit)
-				.map((r) => ({
-					id: String(r.id),
-					kind: String(r.kind),
-					severity: String(r.severity) as StoredNotification['severity'],
-					title: String(r.title),
-					message: String(r.message),
-					dedupKey: r.dedup_key ? String(r.dedup_key) : undefined,
-					createdAt: Number(r.created_at),
-					acked: Number(r.acked) === 1,
-					payload: r.payload_json ? (JSON.parse(String(r.payload_json)) as Record<string, unknown>) : undefined,
-				}));
+				.map((r) => {
+					const payload = r.payload_json
+						? (JSON.parse(String(r.payload_json)) as Record<string, unknown>)
+						: undefined;
+					return {
+						id: String(r.id),
+						kind: String(r.kind),
+						severity: String(r.severity) as StoredNotification['severity'],
+						title: String(r.title),
+						message: String(r.message),
+						dedupKey: r.dedup_key ? String(r.dedup_key) : undefined,
+						createdAt: Number(r.created_at),
+						updatedAt: typeof payload?._updatedAt === 'number' ? payload._updatedAt : undefined,
+						updateCount: typeof payload?._updateCount === 'number' ? payload._updateCount : undefined,
+						resolvedAt: typeof payload?._resolvedAt === 'number' ? payload._resolvedAt : undefined,
+						acked: Number(r.acked) === 1,
+						payload,
+					};
+				});
 		}
 		return (this.jsonState?.notifications ?? []).slice(0, limit);
 	}
@@ -1332,6 +1386,230 @@ export class StateStore {
 			)
 			.sort((a, b) => b.createdAt - a.createdAt)
 			.slice(0, limit);
+	}
+
+	/** Updates an existing notification in-place by dedupKey (for alert refresh without new noisy push). */
+	updateNotificationByDedupKey(
+		dedupKey: string,
+		patch: {
+			title?: string;
+			message?: string;
+			severity?: StoredNotification['severity'];
+			payload?: Record<string, unknown>;
+			resolvedAt?: number;
+			acked?: boolean;
+		},
+	): StoredNotification | null {
+		const now = Date.now();
+		if (this.db) {
+			const row = this.db
+				.prepare('SELECT * FROM notifications WHERE dedup_key = ? ORDER BY created_at DESC LIMIT 1')
+				.get(dedupKey);
+			if (!row) {
+				return null;
+			}
+			const existingPayload = row.payload_json
+				? (JSON.parse(String(row.payload_json)) as Record<string, unknown>)
+				: {};
+			const nextUpdateCount = Number(existingPayload._updateCount ?? 1) + 1;
+			const mergedPayload: Record<string, unknown> = {
+				...existingPayload,
+				...(patch.payload ?? {}),
+				_updatedAt: now,
+				_updateCount: nextUpdateCount,
+				...(patch.resolvedAt !== undefined ? { _resolvedAt: patch.resolvedAt } : {}),
+			};
+			const nextTitle = patch.title ?? String(row.title);
+			const nextMsg = patch.message ?? String(row.message);
+			const nextSev = (patch.severity ?? String(row.severity)) as StoredNotification['severity'];
+			const nextAcked = patch.acked !== undefined ? (patch.acked ? 1 : 0) : Number(row.acked);
+			this.db
+				.prepare(
+					'UPDATE notifications SET title = ?, message = ?, severity = ?, acked = ?, payload_json = ? WHERE id = ?',
+				)
+				.run(nextTitle, nextMsg, nextSev, nextAcked, JSON.stringify(mergedPayload), String(row.id));
+			return {
+				id: String(row.id),
+				kind: String(row.kind),
+				severity: nextSev,
+				title: nextTitle,
+				message: nextMsg,
+				dedupKey,
+				createdAt: Number(row.created_at),
+				updatedAt: now,
+				updateCount: nextUpdateCount,
+				resolvedAt:
+					typeof mergedPayload._resolvedAt === 'number' ? mergedPayload._resolvedAt : undefined,
+				acked: Boolean(nextAcked),
+				payload: mergedPayload,
+			};
+		}
+		if (this.jsonState) {
+			const found = this.jsonState.notifications.find((n) => n.dedupKey === dedupKey);
+			if (!found) {
+				return null;
+			}
+			found.title = patch.title ?? found.title;
+			found.message = patch.message ?? found.message;
+			found.severity = patch.severity ?? found.severity;
+			found.updatedAt = now;
+			found.updateCount = (found.updateCount ?? 1) + 1;
+			if (patch.resolvedAt !== undefined) {
+				found.resolvedAt = patch.resolvedAt;
+			}
+			if (patch.acked !== undefined) {
+				found.acked = patch.acked;
+			}
+			found.payload = {
+				...(found.payload ?? {}),
+				...(patch.payload ?? {}),
+				_updatedAt: now,
+				_updateCount: found.updateCount,
+				...(patch.resolvedAt !== undefined ? { _resolvedAt: patch.resolvedAt } : {}),
+			};
+			this.saveJsonFallback();
+			return found;
+		}
+		return null;
+	}
+
+	saveMandateJson(id: string, status: string, json: string, updatedAt: number): void {
+		if (this.db) {
+			this.db
+				.prepare(
+					`INSERT INTO mandates(id, status, json, updated_at) VALUES(?, ?, ?, ?)
+					 ON CONFLICT(id) DO UPDATE SET status=excluded.status, json=excluded.json, updated_at=excluded.updated_at`,
+				)
+				.run(id, status, json, updatedAt);
+			return;
+		}
+		if (this.jsonState) {
+			this.jsonState.mandates = this.jsonState.mandates ?? {};
+			this.jsonState.mandates[id] = { status, json, updatedAt };
+			this.saveJsonFallback();
+		}
+	}
+
+	getMandateJson(id: string): string | null {
+		if (this.db) {
+			const row = this.db.prepare('SELECT json FROM mandates WHERE id = ?').get(id);
+			return row ? String(row.json) : null;
+		}
+		return this.jsonState?.mandates?.[id]?.json ?? null;
+	}
+
+	listMandateJsons(status?: string, limit = 200): string[] {
+		if (this.db) {
+			const rows = status
+				? this.db
+						.prepare('SELECT json FROM mandates WHERE status = ? ORDER BY updated_at DESC LIMIT ?')
+						.all(status, limit)
+				: this.db
+						.prepare('SELECT json FROM mandates ORDER BY updated_at DESC LIMIT ?')
+						.all(limit);
+			return rows.map((r) => String(r.json));
+		}
+		return Object.values(this.jsonState?.mandates ?? {})
+			.filter((m) => !status || m.status === status)
+			.sort((a, b) => b.updatedAt - a.updatedAt)
+			.slice(0, limit)
+			.map((m) => m.json);
+	}
+
+	saveApiToken(token: StoredApiToken): void {
+		if (this.db) {
+			this.db
+				.prepare(
+					`INSERT OR REPLACE INTO api_tokens(
+						id, label, token_hash, token_prefix, scopes_json, allowed_actions_json,
+						created_by, created_at, expires_at, revoked_at, last_used_at
+					) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				)
+				.run(
+					token.id,
+					token.label,
+					token.tokenHash,
+					token.tokenPrefix,
+					JSON.stringify(token.scopes),
+					token.allowedActions ? JSON.stringify(token.allowedActions) : null,
+					token.createdBy,
+					token.createdAt,
+					token.expiresAt,
+					token.revokedAt ?? null,
+					token.lastUsedAt ?? null,
+				);
+			return;
+		}
+		if (this.jsonState) {
+			this.jsonState.apiTokens = this.jsonState.apiTokens ?? {};
+			this.jsonState.apiTokens[token.id] = token;
+			this.saveJsonFallback();
+		}
+	}
+
+	private mapApiTokenRow(r: Record<string, unknown>): StoredApiToken {
+		return {
+			id: String(r.id),
+			label: String(r.label),
+			tokenHash: String(r.token_hash),
+			tokenPrefix: String(r.token_prefix),
+			scopes: JSON.parse(String(r.scopes_json)) as ApiTokenScope[],
+			allowedActions: r.allowed_actions_json
+				? (JSON.parse(String(r.allowed_actions_json)) as string[])
+				: undefined,
+			createdBy: String(r.created_by),
+			createdAt: Number(r.created_at),
+			expiresAt: r.expires_at !== null && r.expires_at !== undefined ? Number(r.expires_at) : null,
+			revokedAt: r.revoked_at !== null && r.revoked_at !== undefined ? Number(r.revoked_at) : undefined,
+			lastUsedAt: r.last_used_at !== null && r.last_used_at !== undefined ? Number(r.last_used_at) : undefined,
+		};
+	}
+
+	findApiTokenByHash(tokenHash: string): StoredApiToken | null {
+		if (this.db) {
+			const row = this.db.prepare('SELECT * FROM api_tokens WHERE token_hash = ?').get(tokenHash);
+			return row ? this.mapApiTokenRow(row) : null;
+		}
+		const found = Object.values(this.jsonState?.apiTokens ?? {}).find((t) => t.tokenHash === tokenHash);
+		return found ?? null;
+	}
+
+	listApiTokens(): StoredApiToken[] {
+		if (this.db) {
+			return this.db
+				.prepare('SELECT * FROM api_tokens ORDER BY created_at DESC')
+				.all()
+				.map((r) => this.mapApiTokenRow(r));
+		}
+		return Object.values(this.jsonState?.apiTokens ?? {}).sort((a, b) => b.createdAt - a.createdAt);
+	}
+
+	revokeApiToken(id: string, now = Date.now()): boolean {
+		if (this.db) {
+			const row = this.db.prepare('SELECT id FROM api_tokens WHERE id = ?').get(id);
+			if (!row) {
+				return false;
+			}
+			this.db.prepare('UPDATE api_tokens SET revoked_at = ? WHERE id = ?').run(now, id);
+			return true;
+		}
+		if (this.jsonState?.apiTokens?.[id]) {
+			this.jsonState.apiTokens[id].revokedAt = now;
+			this.saveJsonFallback();
+			return true;
+		}
+		return false;
+	}
+
+	touchApiToken(id: string, now = Date.now()): void {
+		if (this.db) {
+			this.db.prepare('UPDATE api_tokens SET last_used_at = ? WHERE id = ?').run(now, id);
+			return;
+		}
+		if (this.jsonState?.apiTokens?.[id]) {
+			this.jsonState.apiTokens[id].lastUsedAt = now;
+			this.saveJsonFallback();
+		}
 	}
 
 	close(): void {

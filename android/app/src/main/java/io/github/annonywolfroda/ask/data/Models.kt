@@ -2,6 +2,7 @@ package io.github.annonywolfroda.ask.data
 
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.URLDecoder
 import java.time.Instant
 import kotlin.math.max
 import kotlin.math.roundToInt
@@ -14,6 +15,7 @@ data class QuotaWindowModel(
     val resetsAtIso: String?,
     val detail: String?,
     val secondary: Boolean,
+    val confidence: String = "verified",
     val burnRatePerHour: Double?,
     val willExhaustBeforeReset: Boolean,
 )
@@ -25,6 +27,11 @@ data class ProviderQuotaModel(
     val enabled: Boolean,
     val active: Boolean,
     val plan: String?,
+    val source: String?,
+    val availability: String?,
+    val availabilityDetail: String?,
+    val freshnessMs: Long?,
+    val quotaStatus: String?,
     val windows: List<QuotaWindowModel>,
     val error: String?,
 )
@@ -39,12 +46,81 @@ data class AgentSessionModel(
     val id: String,
     val name: String,
     val provider: String,
+    val source: String = "daemon",
+    val entityKind: String = "unknown",
+    val isActive: Boolean = true,
+    val isZombie: Boolean = false,
+    val allowedControls: List<String> = listOf("inspect"),
     val workspace: String,
     val status: String,
     val currentTask: String,
     val stepProgress: String?,
     val tokensUsed: Long,
+    val updatedAtMs: Long = 0L,
     val pendingApproval: PendingApprovalModel?,
+)
+
+data class MissionTaskModel(
+    val id: String,
+    val title: String,
+    val role: String,
+    val status: String,
+    val stage: String,
+    val dependsOn: List<String>,
+    val lastFailureCategory: String?,
+    val lastError: String?,
+    val assignedSummary: String?,
+    val attemptCount: Int,
+    val recentLogs: List<String>,
+)
+
+data class MissionModel(
+    val id: String,
+    val title: String,
+    val objective: String,
+    val workspaceRoot: String,
+    val status: String,
+    val stage: String,
+    val updatedAtMs: Long,
+    val tasks: List<MissionTaskModel>,
+)
+
+data class MissionApprovalModel(
+    val id: String,
+    val missionId: String,
+    val taskId: String?,
+    val kind: String,
+    val exactAction: String?,
+    val initiator: String?,
+    val decidingAuthority: String,
+    val requestRecipient: String,
+    val title: String,
+    val prompt: String,
+    val reason: String,
+    val justification: String?,
+    val repo: String?,
+    val branch: String?,
+    val targetBranch: String?,
+    val environment: String?,
+    val risksAndConsequences: List<String>,
+    val acceptEffect: String?,
+    val rejectEffect: String?,
+    val failureCategory: String?,
+    val canPersistAsMandate: Boolean,
+    val status: String,
+    val createdAtMs: Long,
+    val expiresAtMs: Long?,
+)
+
+data class MandateModel(
+    val id: String,
+    val name: String,
+    val status: String,
+    val actions: List<String>,
+    val repo: String,
+    val targetBranchPattern: String,
+    val environment: String,
+    val usageCount: Int,
 )
 
 data class ResourceLockModel(
@@ -56,11 +132,20 @@ data class ResourceLockModel(
     val expiresAtMs: Long,
 )
 
+data class KanbanProjectRefModel(
+    val projectId: String,
+    val projectTitle: String,
+    val statusColumn: String?,
+)
+
 data class KanbanTaskModel(
     val id: String,
     val title: String,
     val status: String,
     val source: String,
+    val repo: String?,
+    val project: String?,
+    val projectRefs: List<KanbanProjectRefModel>,
     val assignedAgentId: String?,
 )
 
@@ -71,25 +156,96 @@ data class AppNotificationModel(
     val title: String,
     val message: String,
     val createdAtMs: Long,
+    val updatedAtMs: Long?,
+    val updateCount: Int,
+    val resolvedAtMs: Long?,
     val acked: Boolean,
+)
+
+data class AgentSummaryModel(
+    val active: Int,
+    val historical: Int,
+    val zombies: Int,
+    val total: Int,
 )
 
 data class DaemonStatusModel(
     val version: String,
     val timestamp: String,
+    val generatedAtMs: Long,
+    val dataAgeMs: Long,
+    val listeningUrls: List<String>,
+    val authScopes: List<String>,
     val aggregatePercent: Double?,
+    val aggregateBasis: String?,
+    val aggregateSkipped: List<String>,
     val providers: List<ProviderQuotaModel>,
     val agents: List<AgentSessionModel>,
+    val historicalAgents: List<AgentSessionModel>,
+    val historicalAgentsTotal: Int,
+    val agentSummary: AgentSummaryModel,
+    val missions: List<MissionModel>,
+    val approvals: List<MissionApprovalModel>,
+    val mandates: List<MandateModel>,
     val locks: List<ResourceLockModel>,
     val kanbanTasks: List<KanbanTaskModel>,
     val notifications: List<AppNotificationModel>,
 )
+
+data class ParsedPairingUri(
+    val url: String,
+    val token: String,
+    val scopes: List<String>,
+    val label: String?,
+    val fingerprint: String?,
+)
+
+object PairingUriParser {
+    fun parse(raw: String): ParsedPairingUri? {
+        val trimmed = raw.trim()
+        if (!trimmed.startsWith("ask://pair?")) return null
+        val query = trimmed.substringAfter("ask://pair?", "")
+        if (query.isBlank()) return null
+        val params = mutableMapOf<String, String>()
+        for (pair in query.split("&")) {
+            val idx = pair.indexOf('=')
+            if (idx <= 0) continue
+            val k = URLDecoder.decode(pair.substring(0, idx), "UTF-8")
+            val v = URLDecoder.decode(pair.substring(idx + 1), "UTF-8")
+            params[k] = v
+        }
+        val url = params["url"]?.trim()?.trimEnd('/') ?: return null
+        val token = params["token"]?.trim() ?: return null
+        if (url.isBlank() || token.isBlank()) return null
+        val scopes = (params["scopes"] ?: "read,supervise")
+            .split(",")
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+        return ParsedPairingUri(
+            url = url,
+            token = token,
+            scopes = scopes,
+            label = params["label"],
+            fingerprint = params["fp"],
+        )
+    }
+}
 
 object StatusParser {
     private fun optNullableString(obj: JSONObject?, key: String): String? {
         if (obj == null || obj.isNull(key)) return null
         val v = obj.optString(key, "")
         return v.ifEmpty { null }
+    }
+
+    private fun parseStringArray(arr: JSONArray?): List<String> {
+        if (arr == null) return emptyList()
+        val out = mutableListOf<String>()
+        for (i in 0 until arr.length()) {
+            val s = arr.optString(i, "")
+            if (s.isNotEmpty()) out.add(s)
+        }
+        return out
     }
 
     fun parseDaemonStatus(jsonText: String): DaemonStatusModel {
@@ -103,17 +259,50 @@ object StatusParser {
 
         val providers = parseProviders(root.optJSONArray("providers"))
         val agents = parseAgents(root.optJSONArray("agents"))
+        val historicalAgents = parseAgents(root.optJSONArray("historicalAgents"))
+        val summaryObj = root.optJSONObject("agentSummary")
+        val summary = if (summaryObj != null) {
+            AgentSummaryModel(
+                active = summaryObj.optInt("active", agents.count { it.isActive }),
+                historical = summaryObj.optInt("historical", historicalAgents.size),
+                zombies = summaryObj.optInt("zombies", 0),
+                total = summaryObj.optInt("total", agents.size + historicalAgents.size),
+            )
+        } else {
+            AgentSummaryModel(
+                active = agents.count { it.isActive },
+                historical = historicalAgents.size + agents.count { !it.isActive },
+                zombies = agents.count { it.isZombie },
+                total = agents.size + historicalAgents.size,
+            )
+        }
+
+        val missions = parseMissions(root.optJSONArray("missions"))
+        val approvals = parseMissionApprovals(root.optJSONArray("approvals"))
+        val mandates = parseMandates(root.optJSONArray("mandates"))
         val locks = parseLocks(root.optJSONArray("locks"))
         val kanbanObj = root.optJSONObject("kanban")
         val tasks = parseKanbanTasks(kanbanObj?.optJSONArray("tasks"))
         val notifications = parseNotifications(root.optJSONArray("notifications"))
 
         return DaemonStatusModel(
-            version = root.optString("version", "5.0.0"),
+            version = root.optString("version", "5.1.0"),
             timestamp = root.optString("timestamp", ""),
+            generatedAtMs = root.optLong("generatedAt", System.currentTimeMillis()),
+            dataAgeMs = root.optLong("dataAgeMs", 0L),
+            listeningUrls = parseStringArray(root.optJSONArray("listeningUrls")),
+            authScopes = parseStringArray(root.optJSONArray("authScopes")),
             aggregatePercent = aggPct,
+            aggregateBasis = optNullableString(aggObj, "basis"),
+            aggregateSkipped = parseStringArray(aggObj?.optJSONArray("incompatibleSkipped")),
             providers = providers,
             agents = agents,
+            historicalAgents = historicalAgents,
+            historicalAgentsTotal = root.optInt("historicalAgentsTotal", historicalAgents.size),
+            agentSummary = summary,
+            missions = missions,
+            approvals = approvals,
+            mandates = mandates,
             locks = locks,
             kanbanTasks = tasks,
             notifications = notifications,
@@ -140,6 +329,7 @@ object StatusParser {
                             resetsAtIso = optNullableString(w, "resetsAt"),
                             detail = optNullableString(w, "detail"),
                             secondary = w.optBoolean("secondary", false),
+                            confidence = w.optString("confidence", "verified"),
                             burnRatePerHour = if (w.isNull("burnRatePerHour")) null else w.optDouble("burnRatePerHour"),
                             willExhaustBeforeReset = w.optBoolean("willExhaustBeforeReset", false),
                         )
@@ -154,6 +344,11 @@ object StatusParser {
                     enabled = p.optBoolean("enabled", false),
                     active = p.optBoolean("active", false),
                     plan = optNullableString(snap, "plan"),
+                    source = optNullableString(snap, "source"),
+                    availability = optNullableString(snap, "availability"),
+                    availabilityDetail = optNullableString(snap, "availabilityDetail"),
+                    freshnessMs = if (snap == null || snap.isNull("freshnessMs")) null else snap.optLong("freshnessMs"),
+                    quotaStatus = optNullableString(snap, "quotaStatus"),
                     windows = windows,
                     error = optNullableString(p, "error"),
                 )
@@ -177,17 +372,144 @@ object StatusParser {
             } else {
                 null
             }
+            val status = a.optString("status", "idle")
+            val isZombie = a.optBoolean("isZombie", false)
+            val defaultActive = !isZombie && status != "completed" && status != "stopped" && status != "disconnected"
+            val isActive = if (a.has("isActive")) a.optBoolean("isActive", defaultActive) else defaultActive
+            val controls = if (a.has("allowedControls")) {
+                parseStringArray(a.optJSONArray("allowedControls"))
+            } else if (isActive) {
+                listOf("inspect")
+            } else {
+                listOf("inspect")
+            }
             out.add(
                 AgentSessionModel(
                     id = a.optString("id"),
                     name = a.optString("name"),
                     provider = a.optString("provider", "unknown"),
+                    source = a.optString("source", "daemon"),
+                    entityKind = a.optString("entityKind", if (isZombie) "zombie_process" else if (isActive) "live_process" else "completed_session"),
+                    isActive = isActive,
+                    isZombie = isZombie,
+                    allowedControls = controls,
                     workspace = a.optString("workspace", ""),
-                    status = a.optString("status", "idle"),
+                    status = status,
                     currentTask = a.optString("currentTask", ""),
                     stepProgress = optNullableString(a, "stepProgress"),
                     tokensUsed = a.optLong("tokensUsed", 0L),
+                    updatedAtMs = a.optLong("updatedAt", 0L),
                     pendingApproval = approval,
+                )
+            )
+        }
+        return out
+    }
+
+    private fun parseMissions(arr: JSONArray?): List<MissionModel> {
+        if (arr == null) return emptyList()
+        val out = mutableListOf<MissionModel>()
+        for (i in 0 until arr.length()) {
+            val m = arr.getJSONObject(i)
+            val tArr = m.optJSONArray("tasks")
+            val tasks = mutableListOf<MissionTaskModel>()
+            if (tArr != null) {
+                for (j in 0 until tArr.length()) {
+                    val t = tArr.getJSONObject(j)
+                    val asg = t.optJSONObject("assigned") ?: t.optJSONObject("assignmentOverride")
+                    val asgSummary = if (asg != null) {
+                        listOfNotNull(
+                            optNullableString(asg, "provider"),
+                            optNullableString(asg, "engine"),
+                            optNullableString(asg, "model"),
+                        ).joinToString(" / ").ifBlank { null }
+                    } else null
+                    val logs = parseStringArray(t.optJSONArray("logs"))
+                    tasks.add(
+                        MissionTaskModel(
+                            id = t.optString("id"),
+                            title = t.optString("title"),
+                            role = t.optString("role", "implementer"),
+                            status = t.optString("status", "pending"),
+                            stage = t.optString("stage", "planned"),
+                            dependsOn = parseStringArray(t.optJSONArray("dependsOn")),
+                            lastFailureCategory = optNullableString(t, "lastFailureCategory"),
+                            lastError = optNullableString(t, "lastError"),
+                            assignedSummary = asgSummary,
+                            attemptCount = t.optJSONArray("attempts")?.length() ?: 0,
+                            recentLogs = logs.takeLast(8),
+                        )
+                    )
+                }
+            }
+            out.add(
+                MissionModel(
+                    id = m.optString("id"),
+                    title = m.optString("title"),
+                    objective = m.optString("objective"),
+                    workspaceRoot = m.optString("workspaceRoot", ""),
+                    status = m.optString("status", "draft"),
+                    stage = m.optString("stage", "planned"),
+                    updatedAtMs = m.optLong("updatedAt", 0L),
+                    tasks = tasks,
+                )
+            )
+        }
+        return out
+    }
+
+    private fun parseMissionApprovals(arr: JSONArray?): List<MissionApprovalModel> {
+        if (arr == null) return emptyList()
+        val out = mutableListOf<MissionApprovalModel>()
+        for (i in 0 until arr.length()) {
+            val a = arr.getJSONObject(i)
+            out.add(
+                MissionApprovalModel(
+                    id = a.optString("id"),
+                    missionId = a.optString("missionId"),
+                    taskId = optNullableString(a, "taskId"),
+                    kind = a.optString("kind", "arbitration"),
+                    exactAction = optNullableString(a, "exactAction"),
+                    initiator = optNullableString(a, "initiator"),
+                    decidingAuthority = a.optString("decidingAuthority", "human"),
+                    requestRecipient = a.optString("requestRecipient", "human"),
+                    title = a.optString("title", "Approval Required"),
+                    prompt = a.optString("prompt", ""),
+                    reason = a.optString("reason", ""),
+                    justification = optNullableString(a, "justification"),
+                    repo = optNullableString(a, "repo"),
+                    branch = optNullableString(a, "branch"),
+                    targetBranch = optNullableString(a, "targetBranch"),
+                    environment = optNullableString(a, "environment"),
+                    risksAndConsequences = parseStringArray(a.optJSONArray("risksAndConsequences")),
+                    acceptEffect = optNullableString(a, "acceptEffect"),
+                    rejectEffect = optNullableString(a, "rejectEffect"),
+                    failureCategory = optNullableString(a, "failureCategory"),
+                    canPersistAsMandate = a.optBoolean("canPersistAsMandate", false),
+                    status = a.optString("status", "pending"),
+                    createdAtMs = a.optLong("createdAt", 0L),
+                    expiresAtMs = if (a.isNull("expiresAt")) null else a.optLong("expiresAt"),
+                )
+            )
+        }
+        return out
+    }
+
+    private fun parseMandates(arr: JSONArray?): List<MandateModel> {
+        if (arr == null) return emptyList()
+        val out = mutableListOf<MandateModel>()
+        for (i in 0 until arr.length()) {
+            val m = arr.getJSONObject(i)
+            out.add(
+                MandateModel(
+                    id = m.optString("id"),
+                    name = m.optString("name"),
+                    status = m.optString("status", "active"),
+                    actions = parseStringArray(m.optJSONArray("actions")),
+                    repo = m.optString("repo", "*"),
+                    targetBranchPattern = m.optString("targetBranchPattern", "*"),
+                    environment = m.optString("environment", "*"),
+                    usageCount = m.optInt("usageCount", 0),
                 )
             )
         }
@@ -218,12 +540,29 @@ object StatusParser {
         val out = mutableListOf<KanbanTaskModel>()
         for (i in 0 until arr.length()) {
             val t = arr.getJSONObject(i)
+            val refsArr = t.optJSONArray("projectRefs")
+            val refs = mutableListOf<KanbanProjectRefModel>()
+            if (refsArr != null) {
+                for (j in 0 until refsArr.length()) {
+                    val r = refsArr.getJSONObject(j)
+                    refs.add(
+                        KanbanProjectRefModel(
+                            projectId = r.optString("projectId"),
+                            projectTitle = r.optString("projectTitle"),
+                            statusColumn = optNullableString(r, "statusColumn"),
+                        )
+                    )
+                }
+            }
             out.add(
                 KanbanTaskModel(
                     id = t.optString("id"),
                     title = t.optString("title"),
                     status = t.optString("status", "todo"),
                     source = t.optString("source", "local"),
+                    repo = optNullableString(t, "repo"),
+                    project = optNullableString(t, "project"),
+                    projectRefs = refs,
                     assignedAgentId = optNullableString(t, "assignedAgentId"),
                 )
             )
@@ -244,6 +583,9 @@ object StatusParser {
                     title = n.optString("title"),
                     message = n.optString("message"),
                     createdAtMs = n.optLong("createdAt", 0L),
+                    updatedAtMs = if (n.isNull("updatedAt")) null else n.optLong("updatedAt"),
+                    updateCount = n.optInt("updateCount", 1),
+                    resolvedAtMs = if (n.isNull("resolvedAt")) null else n.optLong("resolvedAt"),
                     acked = n.optBoolean("acked", false),
                 )
             )
@@ -266,6 +608,16 @@ object WidgetFormatter {
         }
     }
 
+    fun formatFreshness(ageMs: Long): String {
+        val sec = max(0L, ageMs / 1000L)
+        return when {
+            sec < 5 -> "just now"
+            sec < 60 -> "${sec}s ago"
+            sec < 3600 -> "${sec / 60}m ago"
+            else -> "${sec / 3600}h ago"
+        }
+    }
+
     fun formatQuotaWidgetSummary(status: DaemonStatusModel, nowMs: Long = System.currentTimeMillis()): String {
         val activeProviders = status.providers.filter { it.active && it.windows.isNotEmpty() }
         if (activeProviders.isEmpty()) {
@@ -278,19 +630,28 @@ object WidgetFormatter {
                 "codex" -> "CX"
                 "copilot" -> "CP"
                 "routatic" -> "OC"
+                "antigravity" -> "AGY"
                 else -> p.label.take(4)
             }
-            val pct = primary.percent.roundToInt()
-            val reset = formatCountdown(primary.resetsAtIso, nowMs)
-            "$shortName ${pct}% ($reset)"
+            if (primary.confidence == "unknown") {
+                "$shortName Unknown"
+            } else {
+                val pct = primary.percent.roundToInt()
+                val reset = formatCountdown(primary.resetsAtIso, nowMs)
+                "$shortName ${pct}% ($reset)"
+            }
         }
     }
 
     fun formatAgentWidgetBody(status: DaemonStatusModel): String {
-        val activeAgents = status.agents.filter { it.status != "completed" && it.status != "stopped" }
+        val pendingDecisions = status.approvals.count { it.status == "pending" && it.requestRecipient == "human" }
+        if (pendingDecisions > 0) {
+            return "⚠ $pendingDecisions human decision(s) waiting · ${status.agentSummary.active} active agent(s)"
+        }
+        val activeAgents = status.agents.filter { it.isActive }
         if (activeAgents.isEmpty()) {
             val tasksOpen = status.kanbanTasks.count { it.status != "done" }
-            return "No active coding agents · $tasksOpen open Kanban task(s)"
+            return "No active coding agents · $tasksOpen open backlog task(s)"
         }
         return activeAgents.take(2).joinToString("\n") { a ->
             val icon = when (a.status) {
@@ -298,7 +659,7 @@ object WidgetFormatter {
                 "error", "blocked" -> "⚠"
                 else -> "▶"
             }
-            "$icon ${a.name} [${a.status}]: ${a.currentTask.take(48)}"
+            "$icon ${a.name} (${a.status}): ${a.currentTask.take(42)}"
         }
     }
 }

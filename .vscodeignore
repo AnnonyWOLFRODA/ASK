@@ -17,6 +17,10 @@ tests/**
 .ask-kit-state.json
 .agentkit-state.json
 *.vsix
+*.apk
+*.tar.gz
+*.sha256
+*.log
 esbuild.js
 vsc-extension-quickstart.md
 **/tsconfig.json

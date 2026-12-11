@@ -51,6 +51,12 @@ export interface DetailSection {
 	rows: StatRow[];
 }
 
+export type ProviderAvailability =
+	| 'available'
+	| 'unavailable'
+	| 'incompatible_version'
+	| 'unauthenticated';
+
 export interface ProviderSnapshot {
 	id: ProviderId;
 	label: string;
@@ -62,6 +68,14 @@ export interface ProviderSnapshot {
 	plan?: string | null;
 	/** Overall certainty of the quota telemetry in this snapshot. */
 	quotaStatus?: QuotaConfidence;
+	/** Authoritative source of the telemetry (e.g. 'Claude OAuth API', 'Codex CLI', 'agy usage --json'). */
+	source?: string;
+	/** Availability status distinguishing working providers from old/incompatible or unauthenticated CLIs. */
+	availability?: ProviderAvailability;
+	/** Human-readable availability explanation when degraded or incompatible. */
+	availabilityDetail?: string;
+	/** Age in milliseconds when rendered by the control plane. */
+	freshnessMs?: number;
 	requests?: number;
 	tokens?: number;
 	fetchedAt: Date;

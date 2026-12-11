@@ -3,6 +3,7 @@ import { CONFIG_SECTION, readConfig, setProviderEnabled } from './config';
 import type { AgentSession } from './core/agentCoordinator';
 import type { KitProfileCatalog } from './core/kitManager';
 import type { ResourceLock } from './core/lockEngine';
+import type { AuthorizationMandate } from './core/mandateManager';
 import type { MissionApprovalRequest, MissionRecord } from './core/orchestrator';
 import type { PeerDirectoryEntry, PeerMessageEnvelope } from './core/peerBus';
 import type { AskPolicyConfig } from './core/policyConfig';
@@ -38,6 +39,9 @@ export interface PanelAvailableModel extends DiscoveredModelInfo {
 
 export interface PanelSupervisionData {
 	agents: AgentSession[];
+	historicalAgents?: AgentSession[];
+	historicalAgentsTotal?: number;
+	agentSummary?: { active: number; historical: number; zombies: number; total: number };
 	locks: ResourceLock[];
 	kanbanTasks: KanbanTask[];
 	kanbanConnectors: ConnectorStatus[];
@@ -45,11 +49,13 @@ export interface PanelSupervisionData {
 	recommendation: AssistantRecommendation;
 	notifications: StoredNotification[];
 	daemonUrl: string | null;
+	listeningUrls?: string[];
 	daemonDetached?: boolean;
 	protection?: PanelProtectionSummary;
 	availableModels?: PanelAvailableModel[];
 	missions?: MissionRecord[];
 	approvals?: MissionApprovalRequest[];
+	mandates?: AuthorizationMandate[];
 	peers?: PeerDirectoryEntry[];
 	peerMessages?: PeerMessageEnvelope[];
 	policy?: AskPolicyConfig;
@@ -77,12 +83,20 @@ export interface PanelActionHandlers {
 	onRunDoctor?: () => Promise<void>;
 	onCreateMission?: (input: { title: string; objective: string; startImmediately: boolean }) => Promise<void>;
 	onMissionAction?: (missionId: string, action: 'start' | 'pause' | 'resume' | 'cancel' | 'consolidate') => Promise<void>;
+	onCloseMission?: (missionId: string, reason: 'abandoned' | 'superseded' | 'partial_complete') => Promise<void>;
 	onReassignTask?: (
 		missionId: string,
 		taskId: string,
 		assignment: { provider?: string; engine?: string; model?: string; effort?: string },
 	) => Promise<void>;
-	onDecideApproval?: (approvalId: string, decision: 'approved' | 'rejected') => Promise<void>;
+	onDecideApproval?: (
+		approvalId: string,
+		decision: 'approved' | 'rejected',
+		opts?: { persistAsMandate?: boolean },
+	) => Promise<void>;
+	onGrantDevMandates?: () => Promise<void>;
+	onRevokeMandate?: (mandateId: string) => Promise<void>;
+	onGeneratePairingQr?: () => Promise<void>;
 	onSyncProfile?: (profile: string) => Promise<void>;
 	onInstallUpdateAsk?: () => Promise<void>;
 }
@@ -226,7 +240,11 @@ a.task-link:hover { text-decoration:underline; }
 <script>
 const vscode = acquireVsCodeApi();
 const savedState = vscode.getState();
-let activeTab = (savedState && savedState.activeTab) || 'tab-quotas';
+let activeTab = (savedState && savedState.activeTab) || 'tab-missions';
+let missionStatusFilter = (savedState && savedState.missionStatusFilter) || 'all';
+let missionSearchQuery = (savedState && savedState.missionSearchQuery) || '';
+let collapsedSections = (savedState && savedState.collapsedSections) || {};
+let historyAgentPage = 0;
 let agentStateFilter = (savedState && savedState.agentStateFilter) || 'active';
 let taskStatusFilter = (savedState && savedState.taskStatusFilter) || 'all';
 let taskSourceFilter = (savedState && savedState.taskSourceFilter) || 'all';
@@ -252,6 +270,9 @@ function persistUiState() {
 	try {
 		vscode.setState({
 			activeTab: activeTab,
+			missionStatusFilter: missionStatusFilter,
+			missionSearchQuery: missionSearchQuery,
+			collapsedSections: collapsedSections,
 			agentStateFilter: agentStateFilter,
 			taskStatusFilter: taskStatusFilter,
 			taskSourceFilter: taskSourceFilter,
@@ -479,33 +500,41 @@ function render(d) {
 	}
 
 	const agents = sup.agents || [];
+	const historicalAgents = sup.historicalAgents || [];
+	const historicalAgentsTotal = sup.historicalAgentsTotal != null ? sup.historicalAgentsTotal : historicalAgents.length;
 	const locks = sup.locks || [];
 	const tasks = sup.kanbanTasks || [];
 	const connectors = sup.kanbanConnectors || [];
 	const notifications = sup.notifications || [];
 	const missions = sup.missions || [];
 	const approvals = sup.approvals || [];
-	const pendingApprovals = approvals.filter(function (ap) { return ap.status === 'pending'; });
+	const mandates = sup.mandates || [];
+	// Strictly human-addressed pending arbitrations at the very top of the hierarchy
+	const pendingApprovals = approvals.filter(function (ap) {
+		return ap.status === 'pending' && (ap.requestRecipient || 'human') === 'human';
+	});
 	const activeMissionsCount = missions.filter(function (m) {
 		return m.status === 'running' || m.status === 'waiting_approval' || m.status === 'paused';
 	}).length;
 	const peers = sup.peers || [];
 	const peerMessages = sup.peerMessages || [];
-	const unreadNotifs = notifications.filter(function (n) { return !n.acked; }).length;
+	const unreadNotifs = notifications.filter(function (n) { return !n.acked && !n.resolvedAt; }).length;
 	const unreadAgents = agents.filter(function (a) { return Boolean(a.unreadCompletion); }).length;
 	const activeAgents = agents.filter(function (a) {
-		return a.status !== 'completed' && a.status !== 'stopped' && a.status !== 'disconnected';
+		if (typeof a.isActive === 'boolean') return a.isActive;
+		return !a.isZombie && a.status !== 'completed' && a.status !== 'stopped' && a.status !== 'disconnected';
 	});
 	const activeProviders = providers.filter(function (p) { return p.active && p.snapshot; });
 	const errorProviders = providers.filter(function (p) { return p.detected && p.enabled && p.error && !p.snapshot; });
 	const inactiveProviders = providers.filter(function (p) { return !p.active && !p.error; });
 
+	// Mission-First Navigation Hierarchy: 1. Decisions & Missions -> 2. Active Agents -> 3. Quotas -> 4. Projects & Backlog -> 5. Alerts, Mandates & History -> 6. Settings
 	const tabs = [
+		'<div class="tab" role="tab" tabindex="0" data-tab="tab-missions">Missions <span class="pill-count">' + (pendingApprovals.length > 0 ? pendingApprovals.length + '⚠ · ' : '') + activeMissionsCount + '/' + missions.length + '</span></div>',
+		'<div class="tab" role="tab" tabindex="0" data-tab="tab-agents">Agents <span class="pill-count">' + activeAgents.length + (historicalAgentsTotal > 0 ? ' (+' + historicalAgentsTotal + ' hist)' : '') + ' / ' + locks.length + '🔒</span></div>',
 		'<div class="tab" role="tab" tabindex="0" data-tab="tab-quotas">Quotas <span class="pill-count">' + activeProviders.length + '</span></div>',
-		'<div class="tab" role="tab" tabindex="0" data-tab="tab-missions">Missions <span class="pill-count">' + activeMissionsCount + '/' + missions.length + (pendingApprovals.length > 0 ? ' · ' + pendingApprovals.length + '⚠' : '') + '</span></div>',
-		'<div class="tab" role="tab" tabindex="0" data-tab="tab-agents">Agents <span class="pill-count">' + activeAgents.length + (unreadAgents > 0 ? ' · ' + unreadAgents + '✓' : '') + ' / ' + locks.length + '🔒</span></div>',
-		'<div class="tab" role="tab" tabindex="0" data-tab="tab-tasks">Tasks <span class="pill-count">' + tasks.length + '</span></div>',
-		'<div class="tab" role="tab" tabindex="0" data-tab="tab-activity">Activity' + (unreadNotifs > 0 ? ' <span class="pill-count">' + unreadNotifs + '</span>' : '') + '</div>',
+		'<div class="tab" role="tab" tabindex="0" data-tab="tab-tasks">Backlog <span class="pill-count">' + tasks.length + '</span></div>',
+		'<div class="tab" role="tab" tabindex="0" data-tab="tab-activity">Policies &amp; History' + (unreadNotifs > 0 ? ' <span class="pill-count">' + unreadNotifs + '</span>' : '') + '</div>',
 		'<div class="tab" role="tab" tabindex="0" data-tab="tab-settings">Settings</div>'
 	];
 
@@ -526,15 +555,26 @@ function render(d) {
 		activeProviders.forEach(function (p) {
 			const snap = p.snapshot;
 			const pct = (p.aggregatePercent == null) ? 0 : p.aggregatePercent;
-			const dotCol = barColor(pct, warnT, errT);
+			const isCompatWarn = snap.availability === 'incompatible_version' || snap.availability === 'unauthenticated';
+			const dotCol = isCompatWarn ? '#ffd93d' : (snap.quotaStatus === 'unknown' ? '#868e96' : barColor(pct, warnT, errT));
 			const fetchedTitle = snap.fetchedAt ? formatExactDate(snap.fetchedAt, clockFmt) : '';
+			const availBadge = snap.availability === 'incompatible_version'
+				? '<span class="badge badge-warn">Incompatible CLI</span>'
+				: snap.availability === 'unauthenticated'
+					? '<span class="badge badge-warn">Login Required</span>'
+					: '';
 			qHtml += '<div class="card">' +
 				'<div class="card-head" style="margin-bottom:8px">' +
 				'<span class="card-title"><span class="color-dot" style="background:' + dotCol + '"></span>' + esc(p.label) +
 				(snap.plan ? '<span class="badge">' + esc(snap.plan) + '</span>' : '') +
+				availBadge +
+				(snap.source ? '<span class="badge badge-confidence">' + esc(snap.source) + '</span>' : '') +
 				'</span>' +
-				'<span class="label" title="' + esc(fetchedTitle) + '">' + (snap.fetchedAt ? 'Updated ' + timeAgo(snap.fetchedAt) : '') + '</span>' +
+				'<span class="label" title="' + esc(fetchedTitle) + '">' + (snap.fetchedAt ? 'Freshness: ' + timeAgo(snap.fetchedAt) : '') + '</span>' +
 				'</div>';
+			if (snap.availabilityDetail) {
+				qHtml += '<div class="error-banner" style="margin-top:0;margin-bottom:8px">' + esc(snap.availabilityDetail) + '</div>';
+			}
 			qHtml += (snap.windows || []).map(function (w) {
 				return windowRow(w, warnT, errT, clockFmt);
 			}).join('') || '<div class="no-data">No quota windows reported</div>';
@@ -561,6 +601,11 @@ function render(d) {
 		qHtml += '</div>';
 	}
 
+	if (d.aggregate && d.aggregate.basis) {
+		qHtml += '<div class="hint" style="margin-top:6px"><strong>Aggregate basis:</strong> ' + esc(d.aggregate.basis) +
+			((d.aggregate.incompatibleSkipped && d.aggregate.incompatibleSkipped.length > 0) ? (' · Skipped: ' + esc(d.aggregate.incompatibleSkipped.join(', '))) : '') +
+			'</div>';
+	}
 	if (sup.recommendation && sup.recommendation.recommendedProvider) {
 		qHtml += '<div class="card" style="margin-top:4px"><div class="card-head"><span class="card-title">Routing Recommendation: ' + esc(sup.recommendation.label) +
 			'</span><span class="badge badge-info">Advisor</span></div>' +
@@ -587,30 +632,44 @@ function render(d) {
 	}
 	let mHtml = '<div class="tab-content" id="tab-missions" style="display:none">';
 
-	// Pending Human Arbitrations / Sensitive Action Approvals
+	// 1. HUMAN DECISIONS ACTUALLY NEEDED (Top of Mission-First Hierarchy)
 	if (pendingApprovals.length > 0) {
-		mHtml += '<div class="section"><div class="section-title"><span>Pending Human Arbitrations &amp; Sensitive Approvals (' + pendingApprovals.length + ')</span></div>';
+		mHtml += '<div class="section"><div class="section-title"><span>1. Human Decisions Required (' + pendingApprovals.length + ')</span></div>';
 		pendingApprovals.forEach(function (ap) {
-			mHtml += '<div class="card" style="border-color:rgba(255,217,61,0.55)">' +
+			const expiresTxt = ap.expiresAt ? ('Expires ' + formatTimeRemaining(new Date(ap.expiresAt).toISOString(), clockFmt)) : 'No expiry';
+			const risks = Array.isArray(ap.risksAndConsequences) ? ap.risksAndConsequences : [];
+			const resList = Array.isArray(ap.affectedResources) ? ap.affectedResources : [];
+			const evLogs = Array.isArray(ap.evidenceLogs) ? ap.evidenceLogs : [];
+			mHtml += '<div class="card" style="border-color:rgba(255,217,61,0.6)">' +
 				'<div class="card-head"><span class="card-title">⚠ ' + esc(ap.title) +
-				'<span class="badge badge-warn">' + esc(ap.kind) + '</span>' +
+				'<span class="badge badge-warn">' + esc(ap.exactAction || ap.kind) + '</span>' +
+				(ap.failureCategory ? '<span class="badge badge-err">' + esc(ap.failureCategory) + '</span>' : '') +
+				(ap.environment ? '<span class="badge badge-info">' + esc(ap.environment) + '</span>' : '') +
 				'<span class="badge">' + esc(ap.missionId) + (ap.taskId ? ' / ' + esc(ap.taskId) : '') + '</span></span>' +
-				'<span class="label">' + timeAgo(ap.createdAt) + '</span></div>' +
-				'<div class="card-sub"><strong>Prompt:</strong> ' + esc(ap.prompt) +
-				(ap.reason ? '<br><strong>Reason:</strong> ' + esc(ap.reason) : '') +
-				(ap.contextSummary ? '<br><strong>Context:</strong> ' + esc(ap.contextSummary) : '') +
+				'<span class="label">' + timeAgo(ap.createdAt) + ' · ' + esc(expiresTxt) + '</span></div>' +
+				'<div class="card-sub">' +
+				'<strong>Action:</strong> ' + esc(ap.prompt) +
+				(ap.initiator ? '<br><strong>Initiator:</strong> ' + esc(ap.initiator) + ' · <strong>Authority:</strong> ' + esc(ap.decidingAuthority || 'human') : '') +
+				(ap.justification ? '<br><strong>Justification:</strong> ' + esc(ap.justification) : (ap.reason ? '<br><strong>Reason:</strong> ' + esc(ap.reason) : '')) +
+				(ap.repo || ap.branch ? '<br><strong>Scope:</strong> ' + (ap.repo ? '<code>' + esc(ap.repo) + '</code>' : '') + (ap.branch ? ' branch <code>' + esc(ap.branch) + '</code>' : '') + (ap.targetBranch ? ' → <code>' + esc(ap.targetBranch) + '</code>' : '') : '') +
+				(resList.length > 0 ? '<br><strong>Affected resources:</strong> ' + resList.slice(0, 6).map(function (r) { return '<code>' + esc(r) + '</code>'; }).join(', ') : '') +
+				(risks.length > 0 ? '<br><strong>Risks &amp; consequences:</strong> ' + esc(risks.join(' · ')) : '') +
+				(ap.acceptEffect || ap.rejectEffect ? '<br><strong>Accept:</strong> ' + esc(ap.acceptEffect || 'Proceeds') + ' · <strong>Reject:</strong> ' + esc(ap.rejectEffect || 'Cancels') : '') +
 				'</div>' +
+				(evLogs.length > 0 ? '<details class="ask-details"><summary>Evidence Logs (' + evLogs.length + ')</summary><div class="log-box">' + esc(evLogs.join('\\n')) + '</div></details>' : '') +
 				'<div class="card-actions">' +
-				'<button class="btn" data-decide-approval="approved" data-approval-id="' + esc(ap.id) + '">✓ Approve &amp; Resume</button>' +
+				'<button class="btn" data-decide-approval="approved" data-approval-id="' + esc(ap.id) + '">✓ Approve Once &amp; Resume</button>' +
+				(ap.canPersistAsMandate ? '<button class="btn btn-secondary" data-decide-approval="approved" data-persist-mandate="1" data-approval-id="' + esc(ap.id) + '">✓ Approve &amp; Persist Mandate</button>' : '') +
 				'<button class="btn btn-danger" data-decide-approval="rejected" data-approval-id="' + esc(ap.id) + '">✕ Reject</button>' +
 				'</div></div>';
 		});
 		mHtml += '</div>';
 	}
 
-	// New Mission Composer
-	mHtml += '<div class="card"><div class="section-title"><span>Launch Orchestrated Mission</span>' +
-		'<span class="label">Closing VS Code does not stop missions running on the detached daemon</span></div>' +
+	// New Mission Composer (collapsible remembered)
+	const composerOpen = collapsedSections['composer'] !== true;
+	mHtml += '<details class="card ask-details" data-collapsible="composer"' + (composerOpen ? ' open' : '') + '><summary style="font-weight:600;color:var(--vscode-foreground)">+ Launch Orchestrated Mission</summary>' +
+		'<div class="hint" style="margin-bottom:6px">Closing VS Code does not stop missions running on the detached daemon.</div>' +
 		'<div style="display:flex;flex-direction:column;gap:6px">' +
 		'<input class="mapping-input" style="width:100%" id="new-mission-title" value="' + esc(draftMissionTitle) + '" placeholder="Optional short mission title...">' +
 		'<textarea class="ask-textarea" id="new-mission-objective" placeholder="Describe the global goal (separate clauses with newlines or semicolons for automatic multi-task DAG decomposition)...">' + esc(draftMissionObjective) + '</textarea>' +
@@ -618,14 +677,38 @@ function render(d) {
 		'<div class="card-actions">' +
 		'<button class="btn" id="btn-create-start-mission">▶ Create &amp; Start Mission</button>' +
 		'<button class="btn btn-secondary" id="btn-create-draft-mission">Save as Draft</button>' +
-		'</div></div>';
+		'</div></details>';
 
-	// Mission List & DAGs
-	mHtml += '<div class="section"><div class="section-title"><span>Orchestrated Missions (' + missions.length + ')</span></div>';
-	if (missions.length === 0) {
-		mHtml += '<div class="no-data">No missions created yet. Submit an objective above or run <code>ask mission create --objective "..." --start</code>.</div>';
+	// 2. ACTIVE & BLOCKED MISSIONS (active sorted before historical/closed)
+	const isActiveMission = function (m) {
+		return m.status === 'running' || m.status === 'waiting_approval' || m.status === 'paused' || m.status === 'draft' || m.status === 'failed';
+	};
+	const sortedMissions = missions.slice().sort(function (a, b) {
+		const aAct = isActiveMission(a) ? 1 : 0;
+		const bAct = isActiveMission(b) ? 1 : 0;
+		if (aAct !== bAct) return bAct - aAct;
+		return (b.updatedAt || 0) - (a.updatedAt || 0);
+	}).filter(function (m) {
+		if (missionStatusFilter === 'active' && !isActiveMission(m)) return false;
+		if (missionStatusFilter === 'closed' && isActiveMission(m)) return false;
+		if (missionSearchQuery) {
+			const q = missionSearchQuery.toLowerCase();
+			if ((m.id + ' ' + m.title + ' ' + m.objective + ' ' + m.status).toLowerCase().indexOf(q) < 0) return false;
+		}
+		return true;
+	});
+
+	mHtml += '<div class="section"><div class="section-title"><span>2. Orchestrated Missions (' + sortedMissions.length + '/' + missions.length + ')</span></div>' +
+		'<div class="filter-bar">' +
+		'<button class="filter-pill' + (missionStatusFilter === 'all' ? ' active' : '') + '" data-mission-filter="all">All (' + missions.length + ')</button>' +
+		'<button class="filter-pill' + (missionStatusFilter === 'active' ? ' active' : '') + '" data-mission-filter="active">Active &amp; Blocked (' + missions.filter(isActiveMission).length + ')</button>' +
+		'<button class="filter-pill' + (missionStatusFilter === 'closed' ? ' active' : '') + '" data-mission-filter="closed">Completed &amp; Closed (' + missions.filter(function (m) { return !isActiveMission(m); }).length + ')</button>' +
+		'<input class="mapping-input" style="flex:1;min-width:140px" id="filter-mission-search" placeholder="Search missions..." value="' + esc(missionSearchQuery) + '">' +
+		'</div>';
+	if (sortedMissions.length === 0) {
+		mHtml += '<div class="no-data">No missions match this filter. Submit an objective above or run <code>ask mission create --objective "..." --start</code>.</div>';
 	} else {
-		missions.forEach(function (m) {
+		sortedMissions.forEach(function (m) {
 			const mTasks = m.tasks || [];
 			const doneTasks = mTasks.filter(function (t) { return t.status === 'completed'; }).length;
 			const pct = mTasks.length > 0 ? Math.round((doneTasks / mTasks.length) * 100) : 0;
@@ -651,8 +734,9 @@ function render(d) {
 			if (m.status === 'running') {
 				mHtml += '<button class="btn btn-secondary" data-mission-action="pause" data-mission-id="' + esc(m.id) + '">⏸ Pause</button>';
 			}
-			if (m.status === 'running' || m.status === 'paused' || m.status === 'waiting_approval' || m.status === 'draft') {
-				mHtml += '<button class="btn btn-danger" data-mission-action="cancel" data-mission-id="' + esc(m.id) + '">✕ Cancel</button>';
+			if (m.status === 'running' || m.status === 'paused' || m.status === 'waiting_approval' || m.status === 'draft' || m.status === 'failed') {
+				mHtml += '<button class="btn btn-secondary" data-close-mission="partial_complete" data-mission-id="' + esc(m.id) + '" title="Close cleanly without falsifying incomplete tasks">Close (Partial)</button>';
+				mHtml += '<button class="btn btn-danger" data-close-mission="abandoned" data-mission-id="' + esc(m.id) + '">Close (Abandoned)</button>';
 			}
 			if (doneTasks > 0 && m.stage !== 'integrated' && m.stage !== 'published') {
 				mHtml += '<button class="btn btn-secondary" data-mission-action="consolidate" data-mission-id="' + esc(m.id) + '">⚡ Consolidate</button>';
@@ -671,6 +755,7 @@ function render(d) {
 				mHtml += '<div class="dag-task status-' + esc(t.status) + '">' +
 					'<div class="card-head"><span class="card-title"><code>' + esc(t.id) + '</code> ' + esc(t.title) +
 					'<span class="badge ' + missionStatusBadge(t.status) + '">' + esc(t.status) + '</span>' +
+					(t.lastFailureCategory ? '<span class="badge badge-err">' + esc(t.lastFailureCategory) + '</span>' : '') +
 					'<span class="badge badge-confidence">' + esc(t.stage || 'planned') + '</span>' +
 					'<span class="badge">' + esc(t.role) + '/' + esc(t.complexity) + '</span>' +
 					'</span><span class="label">' + esc(asgText || 'auto-routed') + '</span></div>' +
@@ -782,9 +867,15 @@ function render(d) {
 		const conf = confidenceMeta(a);
 		const ownedLocks = locksByAgent[a.id] || [];
 		const lastActiveTitle = a.updatedAt ? formatExactDate(a.updatedAt, clockFmt) : '';
+		const allowed = Array.isArray(a.allowedControls) ? a.allowedControls : null;
+		const canApprove = allowed ? allowed.indexOf('approve') >= 0 : Boolean(a.pendingApproval && !a.pendingApproval.decision && a.stateConfidence === 'confirmed');
+		const canMarkRead = allowed ? allowed.indexOf('mark_read') >= 0 : Boolean(a.unreadCompletion);
+		const canPause = allowed ? allowed.indexOf('pause') >= 0 : (!a.isZombie && meta.group !== 'terminated');
+		const canStop = allowed ? allowed.indexOf('stop') >= 0 : (!a.isZombie && meta.group !== 'terminated');
 		let card = '<div class="card"><div class="card-head">' +
 			'<span class="card-title"><span class="color-dot" style="background:' + meta.dot + '"></span>' + esc(a.name) +
 			'<span class="badge ' + meta.cls + '">' + esc(meta.icon + ' ' + meta.label) + '</span>' +
+			(a.entityKind ? '<span class="badge badge-confidence">' + esc(a.entityKind) + '</span>' : '') +
 			'<span class="badge ' + conf.cls + '" title="' + esc(conf.title) + '">' + esc(conf.label) + '</span>' +
 			(a.pid ? '<span class="badge">PID ' + a.pid + '</span>' : '') +
 			'</span>' +
@@ -802,24 +893,20 @@ function render(d) {
 		} else {
 			card += '<div class="card-sub"><strong>Lock Protection:</strong> No file locks currently held by this session</div>';
 		}
-		if (a.pendingApproval && !a.pendingApproval.decision && a.stateConfidence === 'confirmed') {
+		if (canApprove && a.pendingApproval && !a.pendingApproval.decision) {
 			card += '<div class="error-banner">⏸ Intervention requested: ' + esc(a.pendingApproval.prompt) + '</div>' +
 				'<div class="card-actions">' +
 				'<button class="btn" data-agent-action="approve" data-agent-id="' + esc(a.id) + '">Approve</button>' +
 				'<button class="btn btn-danger" data-agent-action="reject" data-agent-id="' + esc(a.id) + '">Reject</button>' +
-				(a.unreadCompletion ? '<button class="btn btn-secondary" data-agent-action="mark_read" data-agent-id="' + esc(a.id) + '">✓ Mark Read</button>' : '') +
+				(canMarkRead ? '<button class="btn btn-secondary" data-agent-action="mark_read" data-agent-id="' + esc(a.id) + '">✓ Mark Read</button>' : '') +
 				'</div>';
-		} else if (a.unreadCompletion) {
+		} else if (canMarkRead || canPause || canStop) {
 			card += '<div class="card-actions">' +
-				'<button class="btn" data-agent-action="mark_read" data-agent-id="' + esc(a.id) + '">✓ Mark Read</button>' +
-				(meta.group !== 'terminated' && a.status !== 'completed' ? '<button class="btn btn-danger" data-confirm-stop="' + esc(a.id) + '">Stop…</button>' : '') +
+				(canMarkRead ? '<button class="btn" data-agent-action="mark_read" data-agent-id="' + esc(a.id) + '">✓ Mark Read</button>' : '') +
+				(canPause ? '<button class="btn btn-secondary" data-agent-action="pause" data-agent-id="' + esc(a.id) + '">Pause</button>' : '') +
+				(canStop ? '<button class="btn btn-danger" data-confirm-stop="' + esc(a.id) + '">Stop…</button>' : '') +
 				'</div>';
-		} else if (meta.group !== 'terminated') {
-			card += '<div class="card-actions">' +
-				'<button class="btn btn-secondary" data-agent-action="pause" data-agent-id="' + esc(a.id) + '">Pause</button>' +
-				'<button class="btn btn-danger" data-confirm-stop="' + esc(a.id) + '">Stop…</button>' +
-				'</div>';
-			if (pendingConfirmStopId === a.id) {
+			if (canStop && pendingConfirmStopId === a.id) {
 				card += '<div class="confirm-banner"><span>Confirm stopping <strong>' + esc(a.name) + '</strong>' + (a.pid && a.source === 'process' ? ' (terminates OS PID ' + a.pid + ')' : '') + '?</span>' +
 					'<span style="display:flex;gap:6px"><button class="btn btn-danger" data-agent-action="stop" data-agent-id="' + esc(a.id) + '">Confirm Stop</button>' +
 					'<button class="btn btn-secondary" data-cancel-stop="1">Cancel</button></span></div>';
@@ -841,10 +928,19 @@ function render(d) {
 		agHtml += filteredAgents.map(renderAgentCard).join('');
 	}
 
-	if (agentStateFilter === 'active' && terminatedCount > 0) {
-		const terminatedList = agents.filter(function (a) { return agentStateMeta(a).group === 'terminated'; });
-		agHtml += '<details class="ask-details"><summary>Ended, Read &amp; Disconnected Sessions (' + terminatedList.length + ')</summary>' +
-			terminatedList.slice(0, 10).map(renderAgentCard).join('') + '</details>';
+	const allHistorySessions = historicalAgents.length > 0
+		? historicalAgents
+		: agents.filter(function (a) { return agentStateMeta(a).group === 'terminated'; });
+	if (allHistorySessions.length > 0) {
+		const pageSize = 15;
+		const totalPages = Math.max(1, Math.ceil(allHistorySessions.length / pageSize));
+		if (historyAgentPage >= totalPages) historyAgentPage = 0;
+		const slice = allHistorySessions.slice(historyAgentPage * pageSize, (historyAgentPage + 1) * pageSize);
+		const histOpen = collapsedSections['agentHistory'] === false;
+		agHtml += '<details class="ask-details" data-collapsible="agentHistory"' + (histOpen ? ' open' : '') + '><summary>Historical, Disconnected &amp; Zombie Sessions (' + historicalAgentsTotal + ' total · page ' + (historyAgentPage + 1) + '/' + totalPages + ')</summary>' +
+			slice.map(renderAgentCard).join('') +
+			(totalPages > 1 ? '<div class="card-actions"><button class="btn btn-secondary" id="btn-hist-prev"' + (historyAgentPage === 0 ? ' disabled' : '') + '>← Prev</button><button class="btn btn-secondary" id="btn-hist-next"' + (historyAgentPage >= totalPages - 1 ? ' disabled' : '') + '>Next →</button></div>' : '') +
+			'</details>';
 	}
 	agHtml += '</div>';
 
@@ -1012,7 +1108,11 @@ function render(d) {
 				: '<strong>' + esc(t.id) + '</strong> ' + esc(t.title);
 			kbHtml += '<div class="card"><div class="card-head"><span class="card-title">' + titleNode +
 				'<span class="badge">' + esc(t.source) + '</span>' +
-				(t.project ? '<span class="badge badge-info">' + esc(t.project) + '</span>' : '') +
+				(t.repo ? '<span class="badge badge-confidence">' + esc(t.repo) + '</span>' : '') +
+				(t.project && t.project !== t.repo ? '<span class="badge badge-info">' + esc(t.project) + '</span>' : '') +
+				(Array.isArray(t.projectRefs) ? t.projectRefs.map(function (pr) {
+					return '<span class="badge badge-info" title="GitHub Project v2">' + esc(pr.projectTitle + (pr.statusColumn ? ': ' + pr.statusColumn : '')) + '</span>';
+				}).join('') : '') +
 				(t.priority ? '<span class="badge badge-warn">' + esc(t.priority) + '</span>' : '') +
 				'</span>' +
 				'<select class="setting-control kanban-status-select" data-task-id="' + esc(t.id) + '">' +
@@ -1046,10 +1146,31 @@ function render(d) {
 	contents.push(kbHtml);
 
 	// =========================================================================
-	// 4. ACTIVITY TAB — Deduplicated Activity & Notification Center
+	// 4. ACTIVITY & POLICIES TAB — Persistent Mandates, Deduplicated Alerts & History
 	// =========================================================================
-	let actHtml = '<div class="tab-content" id="tab-activity" style="display:none"><div class="section">' +
-		'<div class="section-title"><span>Activity &amp; Notification Center</span>' +
+	let actHtml = '<div class="tab-content" id="tab-activity" style="display:none">';
+
+	// Persistent Revocable Mandates Section
+	actHtml += '<div class="section"><div class="section-title"><span>Persistent Autonomy Mandates (' + mandates.length + ' active)</span>' +
+		'<button class="btn btn-secondary" id="btn-grant-dev-mandates">+ Install Dev Autonomy Preset</button></div>';
+	if (mandates.length === 0) {
+		actHtml += '<div class="card"><div class="no-data">No persistent mandates configured. Routine dev/preprod actions can be delegated safely while merge-to-main, production deploy, release publish, secrets, and real-data destruction remain human-only.</div></div>';
+	} else {
+		mandates.forEach(function (mnd) {
+			actHtml += '<div class="card"><div class="card-head"><span class="card-title"><strong>' + esc(mnd.name) + '</strong>' +
+				'<span class="badge badge-ok">' + esc(mnd.status || 'active') + '</span>' +
+				'<span class="badge badge-info">' + esc(mnd.environment || '*') + '</span></span>' +
+				'<button class="btn btn-danger" data-revoke-mandate="' + esc(mnd.id) + '">Revoke</button></div>' +
+				'<div class="card-sub"><strong>Actions:</strong> ' + esc((mnd.actions || []).join(', ')) +
+				' · <strong>Repo:</strong> <code>' + esc(mnd.repo || '*') + '</code>' +
+				' · <strong>Target branch:</strong> <code>' + esc(mnd.targetBranchPattern || '*') + '</code>' +
+				' · <strong>Used:</strong> ' + (mnd.usageCount || 0) + '×</div></div>';
+		});
+	}
+	actHtml += '</div>';
+
+	actHtml += '<div class="section">' +
+		'<div class="section-title"><span>Activity &amp; Deduplicated Notification Center</span>' +
 		(unreadNotifs > 0 ? '<button class="btn btn-secondary" id="btn-ack-all">Acknowledge All (' + unreadNotifs + ')</button>' : '') +
 		'</div>';
 
@@ -1120,7 +1241,8 @@ function render(d) {
 			actHtml += '<div class="card"><div class="card-head">' +
 				'<span class="card-title">' + esc(n.title) +
 				'<span class="badge ' + cls + '">' + esc(isObs ? 'OBSERVATION' : n.severity.toUpperCase()) + '</span>' +
-				(g.count > 1 ? '<span class="badge badge-muted">×' + g.count + '</span>' : '') +
+				(n.resolvedAt ? '<span class="badge badge-ok">RESOLVED</span>' : '') +
+				((n.updateCount && n.updateCount > 1) ? '<span class="badge badge-muted">↻' + n.updateCount + '</span>' : (g.count > 1 ? '<span class="badge badge-muted">×' + g.count + '</span>' : '')) +
 				'</span>' +
 				(g.unackedIds.length > 0
 					? '<button class="btn btn-secondary" data-ack-group="' + esc(g.unackedIds.join(',')) + '">Ack</button>'
@@ -1311,8 +1433,9 @@ function render(d) {
 	sHtml += '<div class="setting-row"><span class="setting-label">GitHub Kanban repository (owner/repo)</span><input type="text" class="setting-input wide" data-key="ask.kanban.githubRepo" value="' + esc(cfg.githubRepo || '') + '" placeholder="auto-detect from .git/config"></div>';
 	sHtml += '<div class="setting-row"><span class="setting-label">Local kanban.md path (blank = auto)</span><input type="text" class="setting-input wide" data-key="ask.kanban.filePath" value="' + esc(cfg.kanbanFilePath || '') + '" placeholder="workspace/kanban.md"></div>';
 	sHtml += '<div class="setting-row"><span class="setting-label">Linear Kanban integration</span><span class="badge ' + (cfg.linearApiKeySet ? 'badge-ok' : 'badge-muted') + '">' + (cfg.linearApiKeySet ? 'API Key Configured' : 'Not Configured — set in VS Code Settings') + '</span></div>';
-	sHtml += '<div class="setting-row"><span class="setting-label">Core HTTP/SSE Daemon URL</span><code>' + esc(sup.daemonUrl || 'Disabled') + '</code></div>';
+	sHtml += '<div class="setting-row"><span class="setting-label">Core HTTP/SSE Daemon URL(s)</span><code>' + esc((sup.listeningUrls && sup.listeningUrls.length > 0 ? sup.listeningUrls.join(', ') : sup.daemonUrl) || 'Disabled') + '</code></div>';
 	sHtml += '<div class="card-actions" style="margin-top:10px">' +
+		'<button class="btn" id="btn-generate-pair-qr">Generate Scoped Mobile QR Pairing URI</button>' +
 		'<button class="btn btn-secondary" id="btn-run-doctor">Run Diagnostics (Doctor)</button>' +
 		'<button class="btn btn-secondary" data-integration="rollback-latest">Rollback Workspace Hooks</button>' +
 		'<button class="btn btn-secondary" id="btn-open-settings">Open All VS Code Settings</button>' +
@@ -1643,16 +1766,54 @@ function render(d) {
 			vscode.postMessage({ command: 'createMission', title: ttl, objective: obj, startImmediately: false });
 		}
 	});
+	document.querySelectorAll('[data-mission-filter]').forEach(function (el) {
+		el.addEventListener('click', function () {
+			missionStatusFilter = el.dataset.missionFilter;
+			persistUiState();
+			if (lastRenderData) render(lastRenderData);
+		});
+	});
+	var fMisSearch = document.getElementById('filter-mission-search');
+	if (fMisSearch) fMisSearch.addEventListener('input', function () { missionSearchQuery = fMisSearch.value; persistUiState(); if (lastRenderData) render(lastRenderData); });
+	document.querySelectorAll('details[data-collapsible]').forEach(function (el) {
+		el.addEventListener('toggle', function () {
+			collapsedSections[el.dataset.collapsible] = !el.open;
+			persistUiState();
+		});
+	});
 	document.querySelectorAll('[data-mission-action]').forEach(function (el) {
 		el.addEventListener('click', function () {
 			vscode.postMessage({ command: 'missionAction', missionId: el.dataset.missionId, action: el.dataset.missionAction });
 		});
 	});
-	document.querySelectorAll('[data-decide-approval]').forEach(function (el) {
+	document.querySelectorAll('[data-close-mission]').forEach(function (el) {
 		el.addEventListener('click', function () {
-			vscode.postMessage({ command: 'decideApproval', approvalId: el.dataset.approvalId, decision: el.dataset.decideApproval });
+			vscode.postMessage({ command: 'closeMission', missionId: el.dataset.missionId, reason: el.dataset.closeMission });
 		});
 	});
+	document.querySelectorAll('[data-decide-approval]').forEach(function (el) {
+		el.addEventListener('click', function () {
+			vscode.postMessage({
+				command: 'decideApproval',
+				approvalId: el.dataset.approvalId,
+				decision: el.dataset.decideApproval,
+				persistAsMandate: el.dataset.persistMandate === '1'
+			});
+		});
+	});
+	var grantDevBtn = document.getElementById('btn-grant-dev-mandates');
+	if (grantDevBtn) grantDevBtn.addEventListener('click', function () { vscode.postMessage({ command: 'grantDevMandates' }); });
+	document.querySelectorAll('[data-revoke-mandate]').forEach(function (el) {
+		el.addEventListener('click', function () {
+			vscode.postMessage({ command: 'revokeMandate', mandateId: el.dataset.revokeMandate });
+		});
+	});
+	var pairQrBtn = document.getElementById('btn-generate-pair-qr');
+	if (pairQrBtn) pairQrBtn.addEventListener('click', function () { vscode.postMessage({ command: 'generatePairingQr' }); });
+	var histPrevBtn = document.getElementById('btn-hist-prev');
+	if (histPrevBtn) histPrevBtn.addEventListener('click', function () { historyAgentPage = Math.max(0, historyAgentPage - 1); if (lastRenderData) render(lastRenderData); });
+	var histNextBtn = document.getElementById('btn-hist-next');
+	if (histNextBtn) histNextBtn.addEventListener('click', function () { historyAgentPage = historyAgentPage + 1; if (lastRenderData) render(lastRenderData); });
 	document.querySelectorAll('[data-reassign-btn]').forEach(function (el) {
 		el.addEventListener('click', function () {
 			var pair = String(el.dataset.reassignBtn || '');
@@ -1898,6 +2059,10 @@ export class UsagePanel {
 				String(msg.missionId || ''),
 				msg.action as 'start' | 'pause' | 'resume' | 'cancel' | 'consolidate',
 			);
+		} else if (msg.command === 'closeMission') {
+			const r = String(msg.reason || 'abandoned');
+			const reason = r === 'superseded' || r === 'partial_complete' ? r : 'abandoned';
+			await this.handlers.onCloseMission?.(String(msg.missionId || ''), reason);
 		} else if (msg.command === 'reassignTask') {
 			await this.handlers.onReassignTask?.(String(msg.missionId || ''), String(msg.taskId || ''), {
 				provider: msg.provider ? String(msg.provider) : undefined,
@@ -1909,7 +2074,14 @@ export class UsagePanel {
 			await this.handlers.onDecideApproval?.(
 				String(msg.approvalId || ''),
 				msg.decision === 'approved' ? 'approved' : 'rejected',
+				{ persistAsMandate: Boolean(msg.persistAsMandate) },
 			);
+		} else if (msg.command === 'grantDevMandates') {
+			await this.handlers.onGrantDevMandates?.();
+		} else if (msg.command === 'revokeMandate') {
+			await this.handlers.onRevokeMandate?.(String(msg.mandateId || ''));
+		} else if (msg.command === 'generatePairingQr') {
+			await this.handlers.onGeneratePairingQr?.();
 		} else if (msg.command === 'syncProfile') {
 			await this.handlers.onSyncProfile?.(String(msg.profile || 'standard'));
 		} else if (msg.command === 'installUpdateAsk') {

@@ -15,7 +15,14 @@ import {
 	startBackgroundDaemon,
 	stopBackgroundDaemon,
 	type IntegrationScope,
+	type IntegrationTarget,
 } from './core/integrationManager';
+import {
+	buildExampleDevAutonomyMandates,
+	type MandateActionKind,
+	type MandateEnvironment,
+} from './core/mandateManager';
+import type { ApiTokenScope } from './core/stateStore';
 import {
 	checkInstallationCompatibility,
 	checkLatestGitHubRelease,
@@ -40,6 +47,7 @@ import { selectWindow } from './providers/types';
 const BOOLEAN_FLAGS = new Set([
 	'json',
 	'help',
+	'version',
 	'refresh',
 	'no-scan',
 	'force',
@@ -57,6 +65,7 @@ const BOOLEAN_FLAGS = new Set([
 	'start',
 	'wait',
 	'check',
+	'persist',
 ]);
 
 function parseFlags(args: string[]): { positional: string[]; flags: Record<string, string | boolean> } {
@@ -64,6 +73,14 @@ function parseFlags(args: string[]): { positional: string[]; flags: Record<strin
 	const flags: Record<string, string | boolean> = {};
 	for (let i = 0; i < args.length; i++) {
 		const a = args[i];
+		if (a === '-v' || a === '-V') {
+			flags.version = true;
+			continue;
+		}
+		if (a === '-h') {
+			flags.help = true;
+			continue;
+		}
 		if (a.startsWith('--')) {
 			const eq = a.indexOf('=');
 			if (eq >= 0) {
@@ -262,15 +279,26 @@ function renderStatusText(core: CocrutvCore): void {
 
 export async function runCli(argv: string[], opts: { stdinText?: string } = {}): Promise<number> {
 	const { positional, flags } = parseFlags(argv);
-	const cmd = positional[0] || 'status';
+	const asJson = Boolean(flags.json);
+	const cmd = positional[0] || (flags.version ? 'version' : 'status');
 	if (cmd === 'help' || cmd === '--help' || flags.help) {
 		printHelp();
+		return 0;
+	}
+	if (cmd === 'version' || flags.version) {
+		const coreVer = new CocrutvCore({ dbPath: ':memory:', getConfig: () => loadCoreConfig() });
+		const v = coreVer.version;
+		coreVer.dispose();
+		if (asJson) {
+			console.log(JSON.stringify({ name: 'ask', product: 'ASK — Agent Supervision Kernel', version: v }));
+		} else {
+			console.log(`ASK v${v}`);
+		}
 		return 0;
 	}
 
 	const workspaceOverride = typeof flags.workspace === 'string' ? flags.workspace : undefined;
 	const dbOverride = typeof flags.db === 'string' ? flags.db : undefined;
-	const asJson = Boolean(flags.json);
 
 	const core = new CocrutvCore({
 		dbPath: dbOverride,
@@ -699,9 +727,17 @@ export async function runCli(argv: string[], opts: { stdinText?: string } = {}):
 				return 1;
 			}
 			const scope = scopeRaw as IntegrationScope;
+			const rawTargets = typeof flags.targets === 'string' ? flags.targets : '';
+			const targets = rawTargets
+				? (rawTargets
+						.split(',')
+						.map((t) => t.trim())
+						.filter(Boolean) as IntegrationTarget[])
+				: undefined;
 			const plan = planIntegration({
 				scope,
 				workspaceRoot: core.getConfig().workspaceRoot,
+				targets,
 			});
 
 			const wantsApply = Boolean(flags.apply) && !Boolean(flags['dry-run']);
@@ -786,6 +822,15 @@ export async function runCli(argv: string[], opts: { stdinText?: string } = {}):
 			const cfg = core.getConfig();
 			const port = flags.port ? Number(flags.port) : cfg.daemonPort;
 			const host = typeof flags.host === 'string' ? flags.host : cfg.daemonHost;
+			const bindHosts =
+				typeof flags['bind-hosts'] === 'string'
+					? flags['bind-hosts']
+							.split(',')
+							.map((h) => h.trim())
+							.filter(Boolean)
+					: cfg.daemonBindHosts.length > 0
+						? cfg.daemonBindHosts
+						: undefined;
 
 			if (sub === 'status') {
 				const st = await getDaemonProcessStatus(host, port);
@@ -793,33 +838,42 @@ export async function runCli(argv: string[], opts: { stdinText?: string } = {}):
 					asJson
 						? JSON.stringify(st, null, 2)
 						: st.healthy
-							? `ASK Daemon RUNNING at ${st.url}${st.pid ? ` (PID ${st.pid})` : ''}`
+							? `ASK Daemon RUNNING at ${(st.listeningUrls && st.listeningUrls.length > 0 ? st.listeningUrls.join(', ') : st.url)}${st.pid ? ` (PID ${st.pid})` : ''}${typeof st.activeMissions === 'number' ? ` | activeMissions=${st.activeMissions}` : ''}`
 							: `ASK Daemon STOPPED (${host}:${port} not reachable)`,
 				);
 				return st.healthy ? 0 : 1;
 			}
 
 			if (sub === 'stop') {
+				if (!flags.force) {
+					const st = await getDaemonProcessStatus(host, port);
+					if (st.healthy && (st.activeMissions ?? 0) > 0) {
+						console.error(
+							`Refusing to stop ASK daemon while ${st.activeMissions} active mission(s) are executing. Pause missions first or pass --force.`,
+						);
+						return 2;
+					}
+				}
 				const res = await stopBackgroundDaemon();
 				console.log(asJson ? JSON.stringify(res, null, 2) : res.message);
 				return res.stopped ? 0 : 1;
 			}
 
 			if (sub === 'start' && flags.background) {
-				const st = await startBackgroundDaemon({ host, port });
+				const st = await startBackgroundDaemon({ host, bindHosts, port });
 				console.log(
 					asJson
 						? JSON.stringify(st, null, 2)
 						: st.healthy
-							? `ASK Daemon started in background at ${st.url} (PID ${st.pid}, log: ${st.logPath})`
+							? `ASK Daemon started in background at ${(st.listeningUrls && st.listeningUrls.length > 0 ? st.listeningUrls.join(', ') : st.url)} (PID ${st.pid}, log: ${st.logPath})`
 							: `Spawned daemon PID ${st.pid}, still starting (check log: ${st.logPath})`,
 				);
 				return st.running ? 0 : 1;
 			}
 
-			const daemon = new CocrutvDaemonServer(core, { host, port, token: cfg.daemonToken });
-			const boundPort = await daemon.start();
-			console.log(`ASK Control Plane Daemon listening on http://${host}:${boundPort}`);
+			const daemon = new CocrutvDaemonServer(core, { host, bindHosts, port, token: cfg.daemonToken });
+			await daemon.start();
+			console.log(`ASK Control Plane Daemon listening on ${daemon.getListeningUrls().join(', ')}`);
 			const effectiveToken = daemon.getAuthToken();
 			if (effectiveToken && !cfg.daemonToken) {
 				console.log(`Generated Bearer token for non-loopback listener: ${effectiveToken}`);
@@ -1019,12 +1073,53 @@ export async function runCli(argv: string[], opts: { stdinText?: string } = {}):
 				console.log(asJson ? JSON.stringify(task, null, 2) : `Reassigned ${id}/${taskId} -> ${JSON.stringify(override)}`);
 				return 0;
 			}
+			if (sub === 'reconcile') {
+				const taskId = positional[3];
+				if (!taskId) {
+					console.error(
+						'Usage: ask mission reconcile <missionId> <taskId> --summary "..." [--commit <sha>] [--artifact <path>] [--verify-cmd <cmd>]',
+					);
+					return 1;
+				}
+				const res = await core.orchestrator.reconcileExternalTask(id, taskId, {
+					note: typeof flags.summary === 'string' ? flags.summary : 'Externally completed task',
+					actorId: 'cli-human',
+					commitSha: typeof flags.commit === 'string' ? flags.commit : undefined,
+					artifactPaths: typeof flags.artifact === 'string' ? flags.artifact.split(',').map((s) => s.trim()).filter(Boolean) : undefined,
+					verificationCommand: typeof flags['verify-cmd'] === 'string' ? flags['verify-cmd'] : undefined,
+				});
+				console.log(
+					asJson
+						? JSON.stringify(res, null, 2)
+						: `Reconciled ${id}/${taskId} (commit=${res.reconciliation.verifiedCommitSha ?? '-'}, artifacts=${res.reconciliation.verifiedArtifacts?.length ?? 0})`,
+				);
+				return 0;
+			}
+			if (sub === 'close') {
+				const rawReason = typeof flags.reason === 'string' ? flags.reason : 'abandoned';
+				const reason =
+					rawReason === 'abandoned' || rawReason === 'superseded' || rawReason === 'partial_complete'
+						? rawReason
+						: 'abandoned';
+				const closed = core.orchestrator.closeMission(id, {
+					reason,
+					note: typeof flags.note === 'string' ? flags.note : `Closed via CLI (${reason})`,
+					supersededByMissionId: typeof flags['superseded-by'] === 'string' ? flags['superseded-by'] : undefined,
+					closedBy: 'cli-human',
+				});
+				console.log(
+					asJson
+						? JSON.stringify(closed, null, 2)
+						: `Closed mission ${id} as '${closed.status}' (${closed.closureReport?.completedTaskIds.length ?? 0} completed, ${closed.closureReport?.incompleteTaskIds.length ?? 0} incomplete)`,
+				);
+				return 0;
+			}
 		}
 
 		if (cmd === 'approval' || cmd === 'approvals') {
 			const sub = positional[1] || 'list';
 			if (sub === 'list') {
-				const status = typeof flags.status === 'string' ? (flags.status as 'pending' | 'approved' | 'rejected') : undefined;
+				const status = typeof flags.status === 'string' ? (flags.status as 'pending' | 'approved' | 'rejected' | 'expired' | 'superseded' | 'obsolete') : undefined;
 				const approvals = core.orchestrator.listApprovals(status, 50);
 				if (asJson) {
 					console.log(JSON.stringify(approvals, null, 2));
@@ -1032,7 +1127,7 @@ export async function runCli(argv: string[], opts: { stdinText?: string } = {}):
 					console.log('No approval requests.');
 				} else {
 					for (const a of approvals) {
-						console.log(`${a.id} [${a.status}] (${a.kind} | auth=${a.decidingAuthority} -> ${a.requestRecipient}) mission=${a.missionId} task=${a.taskId ?? '-'} — ${a.prompt}`);
+						console.log(`${a.id} [${a.status}] (${a.exactAction || a.kind} | auth=${a.decidingAuthority} -> ${a.requestRecipient}) mission=${a.missionId} task=${a.taskId ?? '-'} — ${a.prompt}`);
 					}
 				}
 				return 0;
@@ -1043,16 +1138,187 @@ export async function runCli(argv: string[], opts: { stdinText?: string } = {}):
 					console.error(`Missing <approvalId>`);
 					return 1;
 				}
+				const durHours = typeof flags['duration-hours'] === 'string' ? Number(flags['duration-hours']) : undefined;
 				const res = await core.orchestrator.decideApproval(
 					id,
 					sub === 'approve' ? 'approved' : 'rejected',
 					typeof flags.note === 'string' ? flags.note : undefined,
 					Boolean(flags['auto-resume']),
 					{ authority: 'human', actorId: 'cli-human' },
+					{
+						persistAsMandate: Boolean(flags.persist),
+						mandateName: typeof flags['mandate-name'] === 'string' ? flags['mandate-name'] : undefined,
+						mandateDurationMs: durHours && Number.isFinite(durHours) && durHours > 0 ? durHours * 3600 * 1000 : undefined,
+						targetBranchPattern: typeof flags['target-branch'] === 'string' ? flags['target-branch'] : undefined,
+						environment: typeof flags.env === 'string' ? (flags.env as MandateEnvironment) : undefined,
+					},
 				);
-				console.log(asJson ? JSON.stringify(res, null, 2) : `Approval ${id}: ${res.approval.status}`);
+				console.log(
+					asJson
+						? JSON.stringify(res, null, 2)
+						: `Approval ${id}: ${res.approval.status}${res.grantedMandate ? ` (persisted mandate ${res.grantedMandate.id})` : ''}`,
+				);
 				return 0;
 			}
+		}
+
+		if (cmd === 'mandate' || cmd === 'mandates') {
+			const sub = positional[1] || 'list';
+			if (sub === 'list') {
+				const mandates = core.orchestrator.mandates.listMandates(flags.all ? undefined : 'active');
+				if (asJson) {
+					console.log(JSON.stringify(mandates, null, 2));
+				} else if (mandates.length === 0) {
+					console.log('No persistent mandates configured.');
+				} else {
+					for (const m of mandates) {
+						const state = m.revokedAt ? 'REVOKED' : m.expiresAt && Date.now() > m.expiresAt ? 'EXPIRED' : 'ACTIVE';
+						console.log(
+							`${m.id} [${state}] ${m.name} | actions=[${m.actions.join(',')}] | repo=${m.repo} | target=${m.targetBranchPattern} | env=${m.environment}`,
+						);
+					}
+				}
+				return 0;
+			}
+			if (sub === 'preset-dev') {
+				const repo = typeof flags.repo === 'string' ? flags.repo : core.getConfig().workspaceRoot || '*';
+				const presets = buildExampleDevAutonomyMandates(repo);
+				const created = presets.map((p) =>
+					core.orchestrator.mandates.grantMandate(p, { authority: 'human', actorId: 'cli-human' }),
+				);
+				console.log(
+					asJson
+						? JSON.stringify({ mandates: created }, null, 2)
+						: `Installed ${created.length} configurable dev-autonomy mandate(s) for repo='${repo}' (merge to main, prod deploy, release publish, secrets & real data remain human-only).`,
+				);
+				return 0;
+			}
+			if (sub === 'grant') {
+				const actions = (typeof flags.actions === 'string' ? flags.actions : '')
+					.split(',')
+					.map((s) => s.trim())
+					.filter(Boolean) as MandateActionKind[];
+				if (actions.length === 0) {
+					console.error(
+						'Usage: ask mandate grant --name "..." --actions git_push_working_branch,open_pr,merge_to_dev [--repo "*"] [--target-branch dev] [--env dev] [--duration-hours 168]',
+					);
+					return 1;
+				}
+				const durHours = typeof flags['duration-hours'] === 'string' ? Number(flags['duration-hours']) : undefined;
+				const mandate = core.orchestrator.mandates.grantMandate(
+					{
+						name: typeof flags.name === 'string' ? flags.name : `Mandate: ${actions.join(',')}`,
+						actions,
+						repo: typeof flags.repo === 'string' ? flags.repo : '*',
+						sourceBranchPattern: typeof flags['source-branch'] === 'string' ? flags['source-branch'] : '*',
+						targetBranchPattern: typeof flags['target-branch'] === 'string' ? flags['target-branch'] : '*',
+						environment: typeof flags.env === 'string' ? (flags.env as MandateEnvironment) : 'dev',
+						durationMs: durHours && Number.isFinite(durHours) && durHours > 0 ? durHours * 3600 * 1000 : null,
+						consentSummary:
+							typeof flags.consent === 'string' ? flags.consent : `Granted via ASK CLI by human operator`,
+					},
+					{ authority: 'human', actorId: 'cli-human' },
+				);
+				console.log(asJson ? JSON.stringify({ mandate }, null, 2) : `Granted mandate ${mandate.id}: ${mandate.name}`);
+				return 0;
+			}
+			if (sub === 'revoke') {
+				const mandateId = positional[2];
+				if (!mandateId) {
+					console.error('Usage: ask mandate revoke <mandateId> [--reason "..."]');
+					return 1;
+				}
+				const revoked = core.orchestrator.mandates.revokeMandate(
+					mandateId,
+					{ authority: 'human', actorId: 'cli-human' },
+					typeof flags.reason === 'string' ? flags.reason : 'Revoked via CLI',
+				);
+				console.log(asJson ? JSON.stringify({ mandate: revoked }, null, 2) : `Revoked mandate ${revoked.id}`);
+				return 0;
+			}
+		}
+
+		if (cmd === 'token' || cmd === 'tokens') {
+			const sub = positional[1] || 'list';
+			if (sub === 'list') {
+				const tokens = core.tokens.listTokens(Boolean(flags.all));
+				if (asJson) {
+					console.log(JSON.stringify(tokens, null, 2));
+				} else if (tokens.length === 0) {
+					console.log('No scoped API tokens.');
+				} else {
+					for (const t of tokens) {
+						console.log(
+							`${t.id} [${t.active ? 'ACTIVE' : 'INACTIVE'}] ${t.prefix}… | label=${t.label} | scopes=[${t.scopes.join(',')}]`,
+						);
+					}
+				}
+				return 0;
+			}
+			if (sub === 'create') {
+				const scopes = (typeof flags.scopes === 'string' ? flags.scopes : 'read,supervise')
+					.split(',')
+					.map((s) => s.trim())
+					.filter(Boolean) as ApiTokenScope[];
+				const days = typeof flags.days === 'string' ? Number(flags.days) : 30;
+				const created = core.tokens.createToken({
+					label: typeof flags.label === 'string' ? flags.label : 'ASK Remote Client',
+					scopes,
+					allowedActions: typeof flags.actions === 'string' ? flags.actions.split(',').map((s) => s.trim()).filter(Boolean) : undefined,
+					expiresInMs: Number.isFinite(days) && days > 0 ? days * 24 * 3600 * 1000 : null,
+					createdBy: 'cli-human',
+				});
+				if (asJson) {
+					console.log(JSON.stringify(created, null, 2));
+				} else {
+					console.log(`Created scoped token ${created.token.id} [${created.token.scopes.join(',')}]`);
+					console.log(`Plaintext token (shown ONCE): ${created.plaintextToken}`);
+				}
+				return 0;
+			}
+			if (sub === 'revoke') {
+				const tokenId = positional[2];
+				if (!tokenId) {
+					console.error('Usage: ask token revoke <tokenId>');
+					return 1;
+				}
+				const ok = core.tokens.revokeToken(tokenId);
+				console.log(asJson ? JSON.stringify({ revoked: ok, tokenId }) : ok ? `Revoked token ${tokenId}` : `Token ${tokenId} not found`);
+				return ok ? 0 : 1;
+			}
+		}
+
+		if (cmd === 'pair') {
+			const cfg = core.getConfig();
+			const baseUrl =
+				typeof flags.url === 'string'
+					? flags.url
+					: `http://${cfg.daemonBindHosts.find((h) => h !== '127.0.0.1' && h !== 'localhost') || cfg.daemonHost}:${cfg.daemonPort}`;
+			const scopes = (typeof flags.scopes === 'string' ? flags.scopes : 'read,supervise')
+				.split(',')
+				.map((s) => s.trim())
+				.filter(Boolean) as ApiTokenScope[];
+			const days = typeof flags.days === 'string' ? Number(flags.days) : 30;
+			const bundle = core.tokens.generatePairingBundle({
+				baseUrl,
+				label: typeof flags.label === 'string' ? flags.label : 'Android Mobile Pair',
+				scopes,
+				allowedActions: typeof flags.actions === 'string' ? flags.actions.split(',').map((s) => s.trim()).filter(Boolean) : undefined,
+				expiresInMs: Number.isFinite(days) && days > 0 ? days * 24 * 3600 * 1000 : undefined,
+				createdBy: 'cli-human',
+			});
+			if (asJson) {
+				console.log(JSON.stringify(bundle, null, 2));
+			} else {
+				console.log(`ASK Mobile Pairing Bundle (token=${bundle.token.id}, scopes=[${bundle.token.scopes.join(',')}])`);
+				console.log(`Pairing URI (encode into QR or paste in ASK Android):`);
+				console.log(`  ${bundle.pairingUri}`);
+				console.log(`Fingerprint: ${bundle.payload.fingerprint}`);
+				for (const note of bundle.securityNotes) {
+					console.log(`  * ${note}`);
+				}
+			}
+			return 0;
 		}
 
 		if (cmd === 'decisions') {
@@ -1248,17 +1514,39 @@ export async function runCli(argv: string[], opts: { stdinText?: string } = {}):
 				console.error(`Incompatible environment: ${compat.issues.join('; ')}`);
 				return 1;
 			}
+			const activeMissions = core.orchestrator
+				.listMissions(50)
+				.filter((m) => m.status === 'running' || m.status === 'waiting_approval');
+			const daemonSt = await getDaemonProcessStatus(core.getConfig().daemonHost, core.getConfig().daemonPort);
+			const activeRunning = core.orchestrator.hasActiveMissions() || activeMissions.length > 0 || (daemonSt.activeMissions ?? 0) > 0;
 			const res = installOrUpdateAsk({
 				version: core.version,
 				externalKitPackPath: typeof flags.pack === 'string' ? flags.pack : undefined,
 			});
+			const warnings = [...compat.warnings, ...res.warnings];
+			if (activeRunning) {
+				warnings.push(
+					`Active mission(s) detected (${activeMissions.map((m) => m.id).join(', ') || daemonSt.activeMissions}): binaries updated safely WITHOUT restarting the live daemon. Restart the daemon after missions complete.`,
+				);
+			}
 			if (asJson) {
-				console.log(JSON.stringify({ ...res, compatibility: compat }, null, 2));
+				console.log(
+					JSON.stringify(
+						{
+							...res,
+							compatibility: compat,
+							activeMissionsDeferredRestart: activeRunning,
+							activeMissionIds: activeMissions.map((m) => m.id),
+						},
+						null,
+						2,
+					),
+				);
 			} else {
 				console.log(`ASK ${res.action} (v${res.manifest.version}, platform=${res.manifest.runtimePlatform})`);
 				console.log(`Stable bin directory: ${res.manifest.binDir}`);
 				console.log(`Config migration: ${res.configMigration.reason}`);
-				for (const w of [...compat.warnings, ...res.warnings]) {
+				for (const w of warnings) {
 					console.log(`Warning: ${w}`);
 				}
 			}
@@ -1296,18 +1584,25 @@ export async function runCli(argv: string[], opts: { stdinText?: string } = {}):
 			return 0;
 		}
 
-		printHelp();
-		return 1;
+		console.error(`Unknown ASK command '${cmd}'. Run 'ask --help' for usage.`);
+		if (asJson) {
+			console.log(JSON.stringify({ ok: false, error: `Unknown command: ${cmd}` }));
+		}
+		return 2;
 	} finally {
 		core.dispose();
 	}
 }
 
-if (require.main === module) {
-	runCli(process.argv.slice(2))
+export function main(argv: string[] = process.argv.slice(2)): void {
+	runCli(argv)
 		.then((code) => process.exit(code))
 		.catch((err) => {
 			console.error(err instanceof Error ? err.message : String(err));
 			process.exit(1);
 		});
+}
+
+if (require.main === module) {
+	main();
 }

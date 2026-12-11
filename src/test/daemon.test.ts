@@ -182,7 +182,7 @@ describe('daemon: HTTP REST, Auth, Locks, Agents, Kanban & SSE', () => {
 				desktopNotifications: false,
 			}),
 		});
-		const server = new CocrutvDaemonServer(core, { host: '0.0.0.0', port: 0 });
+		const server = new CocrutvDaemonServer(core, { host: '0.0.0.0', allowWildcardBind: true, port: 0 });
 		let externalStore: StateStore | null = null;
 		try {
 			const port = await server.start();

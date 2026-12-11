@@ -10,10 +10,18 @@ import { getDefaultMappings, MODEL_PRICING } from '../providers/routatic';
 import { selectWindow, type ProviderId } from '../providers/types';
 import { buildCombined, ProviderRegistry, type CombinedState } from '../registry';
 import { AgentCoordinator } from './agentCoordinator';
-import { cocrutvHomeDir, loadCoreConfig, type CoreConfig } from './config';
+import {
+	cocrutvHomeDir,
+	isLoopbackHostAddress,
+	isWildcardHostAddress,
+	loadCoreConfig,
+	resolveDaemonBindHosts,
+	type CoreConfig,
+} from './config';
 import { checkLatestGitHubRelease, loadKitCatalog, syncKitProfile } from './kitManager';
 import { LocalLlmBridge } from './localLlmBridge';
 import { SessionLockEngine } from './lockEngine';
+import { buildExampleDevAutonomyMandates, type CreateMandateInput } from './mandateManager';
 import { NotificationHub } from './notificationHub';
 import {
 	MissionOrchestrator,
@@ -34,7 +42,8 @@ import {
 } from './policyConfig';
 import { QuotaPredictor } from './predictor';
 import { discoverAvailableModels, ProjectGraphStore } from './projectGraph';
-import { StateStore, type QuotaAlertLatch } from './stateStore';
+import { StateStore, type ApiTokenScope, type QuotaAlertLatch } from './stateStore';
+import { ApiTokenManager, tokenHasScope, type StoredApiToken } from './tokenManager';
 
 export interface CocrutvCoreOptions {
 	version?: string;
@@ -57,17 +66,19 @@ export class CocrutvCore extends EventEmitter {
 	readonly kanban: KanbanSyncHub;
 	readonly peers: PeerMessageBus;
 	readonly orchestrator: MissionOrchestrator;
+	readonly tokens: ApiTokenManager;
 	readonly mcp: McpServer;
 	readonly getConfig: () => CoreConfig;
 	private readonly getModelMappings: () => CombinedState['modelMappings'];
 
 	constructor(options: CocrutvCoreOptions = {}) {
 		super();
-		this.version = options.version ?? '5.0.0';
+		this.version = options.version ?? '5.1.0';
 		this.getConfig = options.getConfig ?? (() => loadCoreConfig());
 		this.getModelMappings = options.getModelMappings ?? (() => getDefaultMappings());
 
 		this.store = new StateStore(options.dbPath);
+		this.tokens = new ApiTokenManager(this.store);
 		this.predictor = new QuotaPredictor(this.store);
 		this.registry = new ProviderRegistry(this.version, {
 			getConfig: this.getConfig,
@@ -405,29 +416,75 @@ export class CocrutvCore extends EventEmitter {
 			const targetWindows = windows.length > 0 ? windows : p.snapshot.windows.slice(0, 1);
 
 			for (const w of targetWindows) {
+				// Never raise quota threshold or exhaustion alerts on unknown/unmeasurable windows
+				if (w.confidence === 'unknown') {
+					continue;
+				}
 				const latchKey = `${p.id}:${accountKey}:${w.key}`;
 				const resetsAtMs = w.resetsAt && !Number.isNaN(w.resetsAt.getTime()) ? w.resetsAt.getTime() : null;
-				// Quantize resetsAt to 10-minute buckets so API countdown jitter does not reset the latch.
-				const cycleKey = resetsAtMs ? String(Math.round(resetsAtMs / 600_000)) : 'rolling';
+				// Quantize resetsAt to 15-minute buckets so API countdown jitter never resets the latch or spawns duplicate forecasts.
+				const cycleKey = resetsAtMs ? String(Math.round(resetsAtMs / 900_000)) : 'rolling';
 				const existing = this.store.getQuotaAlertLatch(latchKey);
+				const cycleChanged = Boolean(existing && existing.cycleKey !== cycleKey);
 
 				const exhaustedRecovered = Boolean(
 					existing &&
-						(w.percent < cfg.errorThreshold || (existing.cycleKey !== cycleKey && w.percent < 100)),
+						(w.percent < cfg.errorThreshold || (cycleChanged && w.percent < 100)),
 				);
 				const criticalRecovered = Boolean(
 					existing &&
 						(w.percent < cfg.warningThreshold ||
-							(existing.cycleKey !== cycleKey && w.percent < cfg.errorThreshold)),
+							(cycleChanged && w.percent < cfg.errorThreshold)),
 				);
 				const warningRecovered = Boolean(
 					existing &&
 						(w.percent < Math.max(0, cfg.warningThreshold - 5) ||
-							(existing.cycleKey !== cycleKey && w.percent < cfg.warningThreshold)),
+							(cycleChanged && w.percent < cfg.warningThreshold)),
 				);
+				// Hysteresis + hold for predictive exhaustion: brief burn-rate oscillation does NOT reset `forecastAlerted`
+				// within the same billing cycle. Only cycle reset or sustained drop below warningThreshold - 10 + 20m hold resets it.
+				const forecastHoldMs = 20 * 60 * 1000;
+				const forecastHoldElapsed = !existing || now - existing.updatedAt >= forecastHoldMs;
 				const forecastRecovered = Boolean(
-					existing && (!w.willExhaustBeforeReset || exhaustedRecovered || existing.cycleKey !== cycleKey),
+					existing &&
+						(cycleChanged ||
+							(exhaustedRecovered && !w.willExhaustBeforeReset) ||
+							(!w.willExhaustBeforeReset &&
+								w.percent < Math.max(0, cfg.warningThreshold - 10) &&
+								forecastHoldElapsed)),
 				);
+
+				// Resolve prior active alerts cleanly in history when quota recovers
+				if (existing) {
+					if (exhaustedRecovered && existing.exhaustedAlerted) {
+						this.notifications.resolveByDedupKey(
+							`quota-exhausted:${latchKey}:${existing.cycleKey}`,
+							`${w.label} recovered to ${w.percent.toFixed(1)}%.`,
+							now,
+						);
+					}
+					if (criticalRecovered && existing.criticalAlerted) {
+						this.notifications.resolveByDedupKey(
+							`quota-error:${latchKey}:${existing.cycleKey}`,
+							`${w.label} dropped below critical threshold (${w.percent.toFixed(1)}%).`,
+							now,
+						);
+					}
+					if (warningRecovered && existing.warningAlerted) {
+						this.notifications.resolveByDedupKey(
+							`quota-warn:${latchKey}:${existing.cycleKey}`,
+							`${w.label} dropped below warning threshold (${w.percent.toFixed(1)}%).`,
+							now,
+						);
+					}
+					if (forecastRecovered && existing.forecastAlerted) {
+						this.notifications.resolveByDedupKey(
+							`quota-predict:${latchKey}:${existing.cycleKey}`,
+							`${w.label} exhaustion forecast cleared (${w.percent.toFixed(1)}%).`,
+							now,
+						);
+					}
+				}
 
 				let exhaustedAlerted = existing ? (exhaustedRecovered ? false : existing.exhaustedAlerted) : false;
 				let criticalAlerted = existing ? (criticalRecovered ? false : existing.criticalAlerted) : false;
@@ -536,31 +593,53 @@ export class CocrutvCore extends EventEmitter {
 					});
 				}
 
-				if (w.willExhaustBeforeReset && w.estimatedExhaustionAt && w.percent < 100 && !forecastAlerted) {
-					await this.handleQuotaThresholdTier({
-						latchKey,
-						cycleKey,
-						state: currentState,
-						flagField: 'forecastAlerted',
-						alreadyAlerted: forecastAlerted,
-						recovered: forecastRecovered,
-						flags: { exhaustedAlerted, criticalAlerted, warningAlerted, forecastAlerted: true },
-						percent: w.percent,
-						resetsAtMs,
-						now,
-						emitInput: {
-							kind: 'predictive_exhaustion',
-							severity: 'warning',
-							title: `${p.label} Exhaustion Forecast`,
-							message: `At ${w.burnRatePerHour ?? 0}%/h, ${w.label} will exhaust around ${w.estimatedExhaustionAt.toLocaleTimeString()} before reset.`,
-							dedupKey: `quota-predict:${latchKey}:${cycleKey}`,
-							payload: {
-								providerId: p.id,
-								windowKey: w.key,
-								estimatedExhaustionAt: w.estimatedExhaustionAt.toISOString(),
+				if (w.willExhaustBeforeReset && w.estimatedExhaustionAt && w.percent < 100) {
+					const forecastDedupKey = `quota-predict:${latchKey}:${cycleKey}`;
+					const forecastMsg = `At ${w.burnRatePerHour ?? 0}%/h, ${w.label} will exhaust around ${w.estimatedExhaustionAt.toLocaleTimeString()} before reset.`;
+					if (forecastAlerted) {
+						// Update active forecast alert in-place without triggering a noisy duplicate notification!
+						this.notifications.refreshByDedupKey(
+							forecastDedupKey,
+							{
+								message: forecastMsg,
+								payload: {
+									providerId: p.id,
+									windowKey: w.key,
+									percent: w.percent,
+									burnRatePerHour: w.burnRatePerHour ?? 0,
+									estimatedExhaustionAt: w.estimatedExhaustionAt.toISOString(),
+								},
 							},
-						},
-					});
+							now,
+						);
+					} else {
+						await this.handleQuotaThresholdTier({
+							latchKey,
+							cycleKey,
+							state: currentState,
+							flagField: 'forecastAlerted',
+							alreadyAlerted: forecastAlerted,
+							recovered: forecastRecovered,
+							flags: { exhaustedAlerted, criticalAlerted, warningAlerted, forecastAlerted: true },
+							percent: w.percent,
+							resetsAtMs,
+							now,
+							emitInput: {
+								kind: 'predictive_exhaustion',
+								severity: 'warning',
+								title: `${p.label} Exhaustion Forecast`,
+								message: forecastMsg,
+								dedupKey: forecastDedupKey,
+								payload: {
+									providerId: p.id,
+									windowKey: w.key,
+									percent: w.percent,
+									burnRatePerHour: w.burnRatePerHour ?? 0,
+									estimatedExhaustionAt: w.estimatedExhaustionAt.toISOString(),
+								},
+							},
+						});
+					}
 				}
 			}
 		}
@@ -568,7 +647,9 @@ export class CocrutvCore extends EventEmitter {
 
 	getFullStatus() {
 		const combined = this.getCombinedState();
-		const activeAgents = this.agents.listAgents(true);
+		const activeAgents = this.agents.listActiveAgents();
+		const historicalAgentsPage = this.agents.listHistoricalAgents({ limit: 50, offset: 0 });
+		const agentSummary = this.agents.getAgentSummary();
 		const activeLocks = this.locks.listActiveLocks();
 		const kanbanTasks = this.kanban.getCachedTasks();
 		const kanbanConnectors = this.kanban.getConnectorStatus();
@@ -582,8 +663,13 @@ export class CocrutvCore extends EventEmitter {
 		const cfg = this.getConfig();
 		const policy = loadEffectivePolicy({ workspaceRoot: cfg.workspaceRoot });
 		const missions = this.orchestrator.listMissions(40);
-		const approvals = this.orchestrator.listApprovals(undefined, 50);
+		const approvals = this.orchestrator.listApprovals(undefined, 80);
+		const mandates = this.orchestrator.mandates.listMandates('active');
 		const peers = this.peers.listPeers();
+		const activeMissionCount = missions.filter((m) => m.status === 'running' || m.status === 'waiting_approval').length;
+		const generatedAt = Date.now();
+		const fetchedAtMs = combined.fetchedAt ? new Date(combined.fetchedAt).getTime() : generatedAt;
+		const dataAgeMs = Math.max(0, generatedAt - (Number.isFinite(fetchedAtMs) ? fetchedAtMs : generatedAt));
 		let profiles: string[] = [];
 		try {
 			profiles = Object.keys(loadKitCatalog(policy.externalKitPackPath || undefined, this.version).profiles);
@@ -593,7 +679,10 @@ export class CocrutvCore extends EventEmitter {
 
 		return {
 			version: this.version,
-			timestamp: new Date().toISOString(),
+			timestamp: new Date(generatedAt).toISOString(),
+			generatedAt,
+			dataAgeMs,
+			activeMissionCount,
 			workspaceRoot: cfg.workspaceRoot,
 			thresholds: {
 				warning: cfg.warningThreshold,
@@ -607,8 +696,12 @@ export class CocrutvCore extends EventEmitter {
 			fetchedAt: combined.fetchedAt,
 			locks: activeLocks,
 			agents: activeAgents,
+			historicalAgents: historicalAgentsPage.items,
+			historicalAgentsTotal: historicalAgentsPage.total,
+			agentSummary,
 			missions,
 			approvals,
+			mandates,
 			peers,
 			policy,
 			profiles,
@@ -647,15 +740,28 @@ export function readDaemonAdminToken(homeDir = cocrutvHomeDir()): string | null 
 
 export interface DaemonServerOptions {
 	host?: string;
+	/** Explicit list of interfaces to listen on simultaneously (e.g. ['127.0.0.1', '10.8.0.1']). */
+	bindHosts?: string[];
+	/** Explicit opt-in required if binding wildcard `0.0.0.0` / `::` (false by default to prevent accidental Internet exposure). */
+	allowWildcardBind?: boolean;
 	port?: number;
 	token?: string;
 	adminTokenHomeDir?: string | false;
 }
 
+interface ResolvedAuthContext {
+	authenticated: boolean;
+	kind: 'admin' | 'legacy_token' | 'scoped_token' | 'unauthenticated_loopback' | 'none';
+	scopes: ApiTokenScope[];
+	scopedToken?: StoredApiToken;
+	reason?: string;
+}
+
 export class CocrutvDaemonServer {
-	private server: http.Server | null = null;
+	private servers: Array<{ host: string; port: number; server: http.Server }> = [];
 	private sseClients = new Set<http.ServerResponse>();
 	private boundPort = 0;
+	private listeningUrls: string[] = [];
 	private autoGeneratedToken = '';
 	private adminToken = '';
 	private wroteAdminTokenPath: string | null = null;
@@ -675,8 +781,15 @@ export class CocrutvDaemonServer {
 	}
 
 	getUrl(): string {
+		if (this.listeningUrls.length > 0) {
+			return this.listeningUrls[0];
+		}
 		const host = this.options.host ?? this.core.getConfig().daemonHost ?? '127.0.0.1';
 		return `http://${host}:${this.boundPort}`;
+	}
+
+	getListeningUrls(): string[] {
+		return [...this.listeningUrls];
 	}
 
 	getAuthToken(): string {
@@ -709,7 +822,19 @@ export class CocrutvDaemonServer {
 
 	private isLoopbackSocket(req: http.IncomingMessage): boolean {
 		const remote = (req.socket?.remoteAddress || '').trim();
-		return remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
+		const isDirectLoopback = remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
+		if (!isDirectLoopback) {
+			return false;
+		}
+		// Never treat proxied/forwarded requests arriving on loopback as trusted local loopback
+		if (
+			req.headers['x-forwarded-for'] ||
+			req.headers['forwarded'] ||
+			req.headers['x-real-ip']
+		) {
+			return false;
+		}
+		return true;
 	}
 
 	private isLoopbackHostHeader(hostHeader: string | undefined): boolean {
@@ -734,65 +859,184 @@ export class CocrutvDaemonServer {
 		);
 	}
 
-	private isAuthorized(req: http.IncomingMessage, pathname?: string): boolean {
-		const token = this.getEffectiveToken();
+	private extractCandidateToken(req: http.IncomingMessage, pathname?: string): string {
 		const auth = req.headers.authorization || '';
-		const bearer = auth.startsWith('Bearer ') ? auth.slice(7) : '';
-		const adminHdr = typeof req.headers['x-ask-admin-token'] === 'string' ? req.headers['x-ask-admin-token'].trim() : '';
-
-		if (this.timingSafeMatch(this.adminToken, adminHdr) || this.timingSafeMatch(this.adminToken, bearer)) {
-			return true;
-		}
-		if (!token) {
-			return this.isLoopbackSocket(req);
-		}
-		let candidate = bearer;
+		let candidate = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
 		// Restrict query-string ?token= exclusively to SSE stream endpoint where EventSource cannot send headers
 		if (!candidate && req.method === 'GET' && pathname === '/api/v1/events') {
 			const url = new URL(req.url || '/', 'http://localhost');
-			candidate = url.searchParams.get('token') ?? '';
+			candidate = (url.searchParams.get('token') ?? '').trim();
 		}
-		return this.timingSafeMatch(token, candidate);
+		return candidate;
 	}
 
 	/**
-	 * Enforces human-operator privilege on sensitive endpoints (human approvals, policy mutation,
-	 * kit sync, DAG revision, force lock release) so unauthenticated local agent processes on
-	 * loopback CANNOT self-approve or weaken security policies.
+	 * Resolves request authentication and scopes independently of source IP for sensitive actions:
+	 * - A valid `X-ASK-Admin-Token` or `Bearer <adminToken>` grants `admin`.
+	 * - A configured static `daemonToken` grants full operator scopes (legacy compatibility).
+	 * - A scoped revocable API token (`ask_...`) grants ONLY its configured scopes (`read|supervise|approve|admin`).
+	 * - Unauthenticated direct loopback (when no static `daemonToken` is configured AND no proxy headers are present)
+	 *   grants ONLY `read` and `supervise` — NEVER `approve` or `admin`! Thus a TCP relay (`socat`) onto 127.0.0.1
+	 *   cannot bypass human authentication on sensitive/approval/mandate/admin endpoints.
 	 */
-	private authorizePrivilegedHuman(
+	private resolveAuthContext(req: http.IncomingMessage, pathname?: string): ResolvedAuthContext {
+		const configuredToken = this.getEffectiveToken();
+		const bearer = this.extractCandidateToken(req, pathname);
+		const adminHdr =
+			typeof req.headers['x-ask-admin-token'] === 'string'
+				? req.headers['x-ask-admin-token'].trim()
+				: '';
+
+		if (
+			this.timingSafeMatch(this.adminToken, adminHdr) ||
+			this.timingSafeMatch(this.adminToken, bearer)
+		) {
+			return {
+				authenticated: true,
+				kind: 'admin',
+				scopes: ['read', 'supervise', 'approve', 'admin'],
+			};
+		}
+
+		if (configuredToken && this.timingSafeMatch(configuredToken, bearer)) {
+			return {
+				authenticated: true,
+				kind: 'legacy_token',
+				scopes: ['read', 'supervise', 'approve', 'admin'],
+			};
+		}
+
+		if (bearer.startsWith('ask_')) {
+			const verified = this.core.tokens.verifyToken(bearer);
+			if (verified.valid && verified.token) {
+				return {
+					authenticated: true,
+					kind: 'scoped_token',
+					scopes: verified.token.scopes,
+					scopedToken: verified.token,
+				};
+			}
+			return {
+				authenticated: false,
+				kind: 'none',
+				scopes: [],
+				reason: verified.reason || 'Invalid or revoked API token',
+			};
+		}
+
+		if (!configuredToken && this.isLoopbackSocket(req)) {
+			// Check whether Host header is loopback (prevent DNS rebinding and external relay via non-loopback Host)
+			const hostHdr = typeof req.headers.host === 'string' ? req.headers.host : undefined;
+			if (!hostHdr || this.isLoopbackHostHeader(hostHdr)) {
+				return {
+					authenticated: true,
+					kind: 'unauthenticated_loopback',
+					scopes: ['read', 'supervise'],
+				};
+			}
+		}
+
+		return {
+			authenticated: false,
+			kind: 'none',
+			scopes: [],
+			reason: 'Missing or invalid authorization token',
+		};
+	}
+
+	private isAuthorized(req: http.IncomingMessage, pathname?: string): boolean {
+		return this.resolveAuthContext(req, pathname).authenticated;
+	}
+
+	/**
+	 * Source-IP-independent authorization check for scoped endpoints.
+	 * - Blocks `peer` / `agent` actors from `approve` and `admin` scopes.
+	 * - Enforces `read` < `supervise` < `approve` < `admin` token scopes regardless of whether the socket is loopback or VPN.
+	 */
+	private authorizeScope(
 		req: http.IncomingMessage,
 		res: http.ServerResponse,
+		requiredScope: ApiTokenScope,
 		origin?: string,
-	): boolean {
-		const actor = typeof req.headers['x-ask-actor'] === 'string' ? req.headers['x-ask-actor'].trim().toLowerCase() : '';
-		if (actor === 'peer' || actor === 'agent') {
+		opts?: { approvalAction?: string },
+	): ResolvedAuthContext | null {
+		const actor =
+			typeof req.headers['x-ask-actor'] === 'string'
+				? req.headers['x-ask-actor'].trim().toLowerCase()
+				: '';
+		if ((requiredScope === 'approve' || requiredScope === 'admin') && (actor === 'peer' || actor === 'agent')) {
 			this.sendJson(
 				res,
 				403,
 				{ error: 'Forbidden: peer/agent actors cannot invoke human-only control plane endpoints' },
 				origin,
 			);
-			return false;
+			return null;
 		}
-		const auth = req.headers.authorization || '';
-		const bearer = auth.startsWith('Bearer ') ? auth.slice(7) : '';
-		const adminHdr = typeof req.headers['x-ask-admin-token'] === 'string' ? req.headers['x-ask-admin-token'].trim() : '';
-		const configuredToken = this.getEffectiveToken();
-		const ok =
-			this.timingSafeMatch(this.adminToken, adminHdr) ||
-			this.timingSafeMatch(this.adminToken, bearer) ||
-			(Boolean(configuredToken) && this.timingSafeMatch(configuredToken, bearer));
-		if (!ok) {
+		const url = new URL(req.url || '/', 'http://localhost');
+		const ctx = this.resolveAuthContext(req, url.pathname);
+		if (!ctx.authenticated) {
 			this.sendJson(
 				res,
 				401,
-				{ error: 'Human admin authorization required (provide X-ASK-Admin-Token or configured Bearer token)' },
+				{ error: ctx.reason || `Authorization required (scope '${requiredScope}')` },
 				origin,
 			);
-			return false;
+			return null;
 		}
-		return true;
+		// Even on loopback, sensitive scopes ('approve' and 'admin') ALWAYS require an explicit token!
+		if ((requiredScope === 'approve' || requiredScope === 'admin') && ctx.kind === 'unauthenticated_loopback') {
+			this.sendJson(
+				res,
+				401,
+				{
+					error: `Explicit authorization required for '${requiredScope}' scope regardless of source IP (provide X-ASK-Admin-Token or scoped Bearer token)`,
+				},
+				origin,
+			);
+			return null;
+		}
+		if (!tokenHasScope(ctx.scopes, requiredScope)) {
+			this.sendJson(
+				res,
+				403,
+				{
+					error: `Insufficient token scope: requires '${requiredScope}', token has [${ctx.scopes.join(', ')}]`,
+				},
+				origin,
+			);
+			return null;
+		}
+		if (
+			requiredScope === 'approve' &&
+			ctx.kind === 'scoped_token' &&
+			ctx.scopedToken &&
+			opts?.approvalAction &&
+			!this.core.tokens.canApproveAction(ctx.scopedToken, opts.approvalAction)
+		) {
+			this.sendJson(
+				res,
+				403,
+				{
+					error: `Scoped token '${ctx.scopedToken.tokenPrefix}' is not authorized to approve action '${opts.approvalAction}'`,
+				},
+				origin,
+			);
+			return null;
+		}
+		return ctx;
+	}
+
+	/**
+	 * Enforces human-operator privilege (`admin` scope) on sensitive endpoints (policy mutation,
+	 * mandates, tokens, kit sync, DAG revision, force lock release) independently of source IP.
+	 */
+	private authorizePrivilegedHuman(
+		req: http.IncomingMessage,
+		res: http.ServerResponse,
+		origin?: string,
+	): boolean {
+		return this.authorizeScope(req, res, 'admin', origin) !== null;
 	}
 
 	private isAllowedCorsOrigin(origin: string | undefined): origin is string {
@@ -838,13 +1082,24 @@ export class CocrutvDaemonServer {
 	}
 
 	async start(): Promise<number> {
-		if (this.server) {
+		if (this.servers.length > 0) {
 			return this.boundPort;
 		}
 
-		const host = this.options.host ?? this.core.getConfig().daemonHost ?? '127.0.0.1';
-		const isLoopback = host === '127.0.0.1' || host === 'localhost' || host === '::1';
-		if (!isLoopback && !this.getEffectiveToken()) {
+		const cfg = this.core.getConfig();
+		const bindHosts = resolveDaemonBindHosts(cfg, this.options.host, this.options.bindHosts);
+		const hasNonLoopback = bindHosts.some((h) => !isLoopbackHostAddress(h));
+		if (
+			bindHosts.some((h) => isWildcardHostAddress(h)) &&
+			!this.options.allowWildcardBind &&
+			process.env.ASK_ALLOW_WILDCARD_BIND !== '1'
+		) {
+			throw new Error(
+				'Refusing implicit wildcard bind (0.0.0.0 / ::) to avoid exposing ASK to the public Internet. ' +
+				'Specify explicit interfaces (e.g. ["127.0.0.1", "10.8.0.1"]) or set ASK_ALLOW_WILDCARD_BIND=1 explicitly.',
+			);
+		}
+		if (hasNonLoopback && !this.getEffectiveToken()) {
 			this.autoGeneratedToken = randomBytes(24).toString('hex');
 		}
 		this.adminToken = randomBytes(32).toString('hex');
@@ -903,14 +1158,14 @@ export class CocrutvDaemonServer {
 			}
 		}, 20000);
 
-		this.server = http.createServer(async (req, res) => {
+		const handleRequest = async (req: http.IncomingMessage, res: http.ServerResponse) => {
 			const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
 
 			if (req.method === 'OPTIONS') {
 				const optHeaders: Record<string, string> = {};
 				if (this.isAllowedCorsOrigin(origin)) {
 					optHeaders['Access-Control-Allow-Origin'] = origin;
-					optHeaders['Access-Control-Allow-Headers'] = 'Content-Type, Authorization';
+					optHeaders['Access-Control-Allow-Headers'] = 'Content-Type, Authorization, X-ASK-Admin-Token';
 					optHeaders['Access-Control-Allow-Methods'] = 'GET, POST, OPTIONS';
 				}
 				res.writeHead(204, optHeaders);
@@ -924,7 +1179,17 @@ export class CocrutvDaemonServer {
 			const reply = (status: number, data: unknown) => this.sendJson(res, status, data, origin);
 
 			if (pathname === '/api/v1/health') {
-				reply(200, { ok: true, version: this.core.version, timestamp: Date.now() });
+				const activeMissions = this.core.orchestrator.listMissions(50).filter(
+					(m) => m.status === 'running' || m.status === 'waiting_approval',
+				).length;
+				reply(200, {
+					ok: true,
+					version: this.core.version,
+					timestamp: Date.now(),
+					listeningUrls: this.listeningUrls,
+					activeMissions,
+					authMode: 'source_ip_independent_scoped',
+				});
 				return;
 			}
 
@@ -933,28 +1198,28 @@ export class CocrutvDaemonServer {
 					? req.headers['sec-fetch-site'].toLowerCase()
 					: undefined;
 			const hostHeader = typeof req.headers.host === 'string' ? req.headers.host : undefined;
+			const authCtx = this.resolveAuthContext(req, pathname);
 
 			// Guard against cross-site browser requests (CSRF / DNS rebinding / null origin)
 			if (
 				(origin && !this.isAllowedCorsOrigin(origin)) ||
 				origin === 'null' ||
 				secFetchSite === 'cross-site' ||
-				(!this.isLoopbackHostHeader(hostHeader) && !this.isAuthorized(req))
+				(!this.isLoopbackHostHeader(hostHeader) && !authCtx.authenticated)
 			) {
-				const configuredToken = this.getEffectiveToken();
-				if (!configuredToken || !this.isAuthorized(req)) {
+				if (!authCtx.authenticated || authCtx.kind === 'unauthenticated_loopback') {
 					reply(403, { error: 'Forbidden origin or Host header' });
 					return;
 				}
 			}
 
-			if (!this.isLoopbackSocket(req) && !this.getEffectiveToken()) {
-				reply(401, { error: 'Unauthorized: remote connections require Bearer token' });
+			if (!authCtx.authenticated) {
+				reply(401, { error: authCtx.reason || 'Unauthorized' });
 				return;
 			}
 
-			if (!this.isAuthorized(req, pathname)) {
-				reply(401, { error: 'Unauthorized' });
+			if (req.method === 'GET' && !tokenHasScope(authCtx.scopes, 'read')) {
+				reply(403, { error: 'Insufficient token scope: read required' });
 				return;
 			}
 
@@ -978,11 +1243,18 @@ export class CocrutvDaemonServer {
 				}
 
 				if (req.method === 'GET' && pathname === '/api/v1/status') {
-					reply(200, this.core.getFullStatus());
+					reply(200, {
+						...this.core.getFullStatus(),
+						listeningUrls: this.listeningUrls,
+						authScopes: authCtx.scopes,
+					});
 					return;
 				}
 
 				if (req.method === 'POST' && pathname === '/api/v1/refresh') {
+					if (!this.authorizeScope(req, res, 'supervise', origin)) {
+						return;
+					}
 					const anyError = await this.core.refresh();
 					reply(200, { anyError, status: this.core.getFullStatus() });
 					return;
@@ -990,7 +1262,21 @@ export class CocrutvDaemonServer {
 
 				// Agents endpoints
 				if (req.method === 'GET' && pathname === '/api/v1/agents') {
-					reply(200, { agents: this.core.agents.listAgents(true) });
+					const includeHistorical = url.searchParams.get('includeHistorical') === 'true';
+					const limit = Number(url.searchParams.get('limit') || '50');
+					const offset = Number(url.searchParams.get('offset') || '0');
+					const active = this.core.agents.listActiveAgents();
+					const historicalPage = this.core.agents.listHistoricalAgents({
+						limit: Number.isFinite(limit) ? limit : 50,
+						offset: Number.isFinite(offset) ? offset : 0,
+					});
+					reply(200, {
+						agents: includeHistorical ? [...active, ...historicalPage.items] : active,
+						activeAgents: active,
+						historicalAgents: historicalPage.items,
+						historicalTotal: historicalPage.total,
+						summary: this.core.agents.getAgentSummary(),
+					});
 					return;
 				}
 
@@ -1031,12 +1317,15 @@ export class CocrutvDaemonServer {
 					const body = await this.readBody(req);
 					const action = String(body.action || '');
 					if (action === 'approve' || action === 'reject') {
-						if (!this.authorizePrivilegedHuman(req, res, origin)) {
+						if (!this.authorizeScope(req, res, 'approve', origin, { approvalAction: 'agent_approval' })) {
 							return;
 						}
 						const decision = action === 'approve' ? 'approved' : 'rejected';
 						const actionResult = this.core.agents.respondToApproval(agentId, decision);
 						reply(actionResult.updated ? 200 : 409, actionResult);
+						return;
+					}
+					if (!this.authorizeScope(req, res, 'supervise', origin)) {
 						return;
 					}
 					if (action === 'mark_read') {
@@ -1353,6 +1642,9 @@ export class CocrutvDaemonServer {
 
 				const missionActionMatch = pathname.match(/^\/api\/v1\/missions\/([^/]+)\/(start|pause|resume|cancel|consolidate)$/);
 				if (req.method === 'POST' && missionActionMatch) {
+					if (!this.authorizeScope(req, res, 'supervise', origin)) {
+						return;
+					}
 					const missionId = decodeURIComponent(missionActionMatch[1]);
 					const action = missionActionMatch[2];
 					const body = await this.readBody(req);
@@ -1384,8 +1676,53 @@ export class CocrutvDaemonServer {
 					return;
 				}
 
+				const missionCloseMatch = pathname.match(/^\/api\/v1\/missions\/([^/]+)\/close$/);
+				if (req.method === 'POST' && missionCloseMatch) {
+					if (!this.authorizePrivilegedHuman(req, res, origin)) {
+						return;
+					}
+					const missionId = decodeURIComponent(missionCloseMatch[1]);
+					const body = await this.readBody(req);
+					const reason = (
+						body.reason === 'abandoned' || body.reason === 'superseded' || body.reason === 'partial_complete'
+							? body.reason
+							: 'abandoned'
+					) as 'abandoned' | 'superseded' | 'partial_complete';
+					const closed = this.core.orchestrator.closeMission(missionId, {
+						reason,
+						note: body.note ? String(body.note) : 'Closed via API',
+						supersededByMissionId: body.supersededByMissionId ? String(body.supersededByMissionId) : undefined,
+						closedBy: 'human',
+					});
+					reply(200, { mission: closed, closureReport: closed.closureReport });
+					return;
+				}
+
+				const taskReconcileMatch = pathname.match(/^\/api\/v1\/missions\/([^/]+)\/tasks\/([^/]+)\/reconcile$/);
+				if (req.method === 'POST' && taskReconcileMatch) {
+					if (!this.authorizePrivilegedHuman(req, res, origin)) {
+						return;
+					}
+					const missionId = decodeURIComponent(taskReconcileMatch[1]);
+					const taskId = decodeURIComponent(taskReconcileMatch[2]);
+					const body = await this.readBody(req);
+					const result = await this.core.orchestrator.reconcileExternalTask(missionId, taskId, {
+						note: String(body.summary || body.note || 'Externally completed task'),
+						actorId: body.reconciledBy ? String(body.reconciledBy) : 'human',
+						commitSha: body.commitSha ? String(body.commitSha) : undefined,
+						artifactPaths: Array.isArray(body.artifactPaths) ? body.artifactPaths.map(String) : undefined,
+						verificationCommand: body.verificationCommand ? String(body.verificationCommand) : undefined,
+						runTaskQualification: body.runQualification !== false,
+					});
+					reply(200, result);
+					return;
+				}
+
 				const taskReassignMatch = pathname.match(/^\/api\/v1\/missions\/([^/]+)\/tasks\/([^/]+)\/reassign$/);
 				if (req.method === 'POST' && taskReassignMatch) {
+					if (!this.authorizeScope(req, res, 'supervise', origin)) {
+						return;
+					}
 					const missionId = decodeURIComponent(taskReassignMatch[1]);
 					const taskId = decodeURIComponent(taskReassignMatch[2]);
 					const body = await this.readBody(req);
@@ -1402,7 +1739,14 @@ export class CocrutvDaemonServer {
 
 				// Mission Approvals, Hierarchical Routing & Internal Decision Audit endpoints
 				if (req.method === 'GET' && pathname === '/api/v1/approvals') {
-					const statusFilter = url.searchParams.get('status') as 'pending' | 'approved' | 'rejected' | 'expired' | null;
+					const statusFilter = url.searchParams.get('status') as
+						| 'pending'
+						| 'approved'
+						| 'rejected'
+						| 'expired'
+						| 'superseded'
+						| 'obsolete'
+						| null;
 					const recipientFilter = url.searchParams.get('recipient');
 					const all = this.core.orchestrator.listApprovals(statusFilter ?? undefined, 100);
 					const approvals = recipientFilter
@@ -1457,9 +1801,6 @@ export class CocrutvDaemonServer {
 
 				const approvalDecideMatch = pathname.match(/^\/api\/v1\/approvals\/([^/]+)\/decide$/);
 				if (req.method === 'POST' && approvalDecideMatch) {
-					if (!this.authorizePrivilegedHuman(req, res, origin)) {
-						return;
-					}
 					const approvalId = decodeURIComponent(approvalDecideMatch[1]);
 					const body = await this.readBody(req);
 					const decision = body.decision === 'approved' ? 'approved' : body.decision === 'rejected' ? 'rejected' : null;
@@ -1467,13 +1808,145 @@ export class CocrutvDaemonServer {
 						reply(400, { error: 'decision must be "approved" or "rejected"' });
 						return;
 					}
+					const targetAppr = this.core.orchestrator.listApprovals(undefined, 200).find((a) => a.id === approvalId);
+					const requiredScope: ApiTokenScope = body.persistAsMandate ? 'admin' : 'approve';
+					if (
+						!this.authorizeScope(req, res, requiredScope, origin, {
+							approvalAction: targetAppr?.exactAction ?? targetAppr?.kind,
+						})
+					) {
+						return;
+					}
 					const decideResult = await this.core.orchestrator.decideApproval(
 						approvalId,
 						decision,
 						body.note ? String(body.note) : undefined,
 						Boolean(body.autoResume),
+						{ authority: 'human', actorId: authCtx.scopedToken ? `token:${authCtx.scopedToken.tokenPrefix}` : 'human' },
+						{
+							persistAsMandate: Boolean(body.persistAsMandate),
+							mandateName: body.mandateName ? String(body.mandateName) : undefined,
+							mandateDurationMs:
+								typeof body.mandateDurationMs === 'number' ? body.mandateDurationMs : undefined,
+							targetBranchPattern: body.targetBranchPattern ? String(body.targetBranchPattern) : undefined,
+							environment: body.environment ? (String(body.environment) as never) : undefined,
+						},
 					);
 					reply(200, decideResult);
+					return;
+				}
+
+				// Persistent Revocable Mandates endpoints
+				if (req.method === 'GET' && pathname === '/api/v1/mandates') {
+					const includeInactive = url.searchParams.get('includeInactive') === 'true';
+					reply(200, { mandates: this.core.orchestrator.mandates.listMandates(includeInactive ? undefined : 'active') });
+					return;
+				}
+
+				if (req.method === 'POST' && pathname === '/api/v1/mandates') {
+					if (!this.authorizePrivilegedHuman(req, res, origin)) {
+						return;
+					}
+					const body = await this.readBody(req);
+					const mandate = this.core.orchestrator.mandates.grantMandate(
+						body as unknown as CreateMandateInput,
+						{ authority: 'human', actorId: authCtx.scopedToken ? `token:${authCtx.scopedToken.tokenPrefix}` : 'human' },
+					);
+					reply(201, { mandate });
+					return;
+				}
+
+				if (req.method === 'POST' && pathname === '/api/v1/mandates/preset/dev') {
+					if (!this.authorizePrivilegedHuman(req, res, origin)) {
+						return;
+					}
+					const body = await this.readBody(req);
+					const repo = body.repo ? String(body.repo) : this.core.getConfig().workspaceRoot || '*';
+					const presets = buildExampleDevAutonomyMandates(repo);
+					const created = presets.map((p) =>
+						this.core.orchestrator.mandates.grantMandate(p, { authority: 'human', actorId: 'human' }),
+					);
+					reply(201, { mandates: created });
+					return;
+				}
+
+				const mandateRevokeMatch = pathname.match(/^\/api\/v1\/mandates\/([^/]+)\/revoke$/);
+				if (req.method === 'POST' && mandateRevokeMatch) {
+					if (!this.authorizePrivilegedHuman(req, res, origin)) {
+						return;
+					}
+					const mandateId = decodeURIComponent(mandateRevokeMatch[1]);
+					const body = await this.readBody(req);
+					const mandate = this.core.orchestrator.mandates.revokeMandate(
+						mandateId,
+						{ authority: 'human', actorId: 'human' },
+						body.reason ? String(body.reason) : 'Revoked via API',
+					);
+					reply(200, { mandate });
+					return;
+				}
+
+				// Scoped Revocable API Tokens & QR Pairing endpoints
+				if (req.method === 'GET' && pathname === '/api/v1/tokens') {
+					if (!this.authorizePrivilegedHuman(req, res, origin)) {
+						return;
+					}
+					const includeRevoked = url.searchParams.get('includeRevoked') === 'true';
+					reply(200, { tokens: this.core.tokens.listTokens(includeRevoked) });
+					return;
+				}
+
+				if (req.method === 'POST' && pathname === '/api/v1/tokens') {
+					if (!this.authorizePrivilegedHuman(req, res, origin)) {
+						return;
+					}
+					const body = await this.readBody(req);
+					const scopes = Array.isArray(body.scopes)
+						? (body.scopes.map(String) as ApiTokenScope[])
+						: (['read', 'supervise'] as ApiTokenScope[]);
+					const created = this.core.tokens.createToken({
+						label: String(body.label || 'Remote client'),
+						scopes,
+						allowedActions: Array.isArray(body.allowedActions) ? body.allowedActions.map(String) : undefined,
+						expiresInMs: typeof body.expiresInMs === 'number' ? body.expiresInMs : null,
+						createdBy: 'human',
+					});
+					reply(201, created);
+					return;
+				}
+
+				const tokenRevokeMatch = pathname.match(/^\/api\/v1\/tokens\/([^/]+)\/revoke$/);
+				if (req.method === 'POST' && tokenRevokeMatch) {
+					if (!this.authorizePrivilegedHuman(req, res, origin)) {
+						return;
+					}
+					const tokenId = decodeURIComponent(tokenRevokeMatch[1]);
+					const revoked = this.core.tokens.revokeToken(tokenId);
+					reply(revoked ? 200 : 404, { revoked, tokenId });
+					return;
+				}
+
+				if (req.method === 'POST' && pathname === '/api/v1/pair/qr') {
+					if (!this.authorizePrivilegedHuman(req, res, origin)) {
+						return;
+					}
+					const body = await this.readBody(req);
+					const preferredUrl =
+						(body.baseUrl ? String(body.baseUrl).trim() : '') ||
+						this.listeningUrls.find((u) => !u.includes('127.0.0.1') && !u.includes('localhost')) ||
+						this.getUrl();
+					const scopes = Array.isArray(body.scopes)
+						? (body.scopes.map(String) as ApiTokenScope[])
+						: (['read', 'supervise'] as ApiTokenScope[]);
+					const bundle = this.core.tokens.generatePairingBundle({
+						baseUrl: preferredUrl,
+						label: body.label ? String(body.label) : undefined,
+						scopes,
+						allowedActions: Array.isArray(body.allowedActions) ? body.allowedActions.map(String) : undefined,
+						expiresInMs: typeof body.expiresInMs === 'number' ? body.expiresInMs : undefined,
+						createdBy: 'human',
+					});
+					reply(201, bundle);
 					return;
 				}
 
@@ -1621,19 +2094,43 @@ export class CocrutvDaemonServer {
 					error: err instanceof Error ? err.message : String(err),
 				});
 			}
-		});
+		};
 
-		const port = this.options.port ?? this.core.getConfig().daemonPort ?? 4848;
+		const requestedPort = this.options.port ?? cfg.daemonPort ?? 4848;
+		const startedServers: Array<{ host: string; port: number; server: http.Server }> = [];
 
-		return new Promise((resolve, reject) => {
-			this.server!.once('error', reject);
-			this.server!.listen(port, host, () => {
-				const addr = this.server!.address();
-				this.boundPort = typeof addr === 'object' && addr ? addr.port : port;
-				this.core.orchestrator.recoverInterruptedOnStartup();
-				resolve(this.boundPort);
-			});
+		try {
+			let activePort = requestedPort;
+			for (const bindHost of bindHosts) {
+				const srv = http.createServer(handleRequest);
+				const listenedPort = await new Promise<number>((resolve, reject) => {
+					srv.once('error', reject);
+					srv.listen(activePort, bindHost, () => {
+						const addr = srv.address();
+						const p = typeof addr === 'object' && addr ? addr.port : activePort;
+						resolve(p);
+					});
+				});
+				if (activePort === 0) {
+					activePort = listenedPort;
+				}
+				startedServers.push({ host: bindHost, port: listenedPort, server: srv });
+			}
+		} catch (err) {
+			for (const s of startedServers) {
+				await new Promise<void>((r) => s.server.close(() => r()));
+			}
+			throw err;
+		}
+
+		this.servers = startedServers;
+		this.boundPort = startedServers[0]?.port ?? requestedPort;
+		this.listeningUrls = startedServers.map((s) => {
+			const formattedHost = s.host.includes(':') && !s.host.startsWith('[') ? `[${s.host}]` : s.host;
+			return `http://${formattedHost}:${s.port}`;
 		});
+		this.core.orchestrator.recoverInterruptedOnStartup();
+		return this.boundPort;
 	}
 
 	async stop(): Promise<void> {
@@ -1667,14 +2164,20 @@ export class CocrutvDaemonServer {
 			}
 			this.wroteAdminTokenPath = null;
 		}
-		if (!this.server) {
+		if (this.servers.length === 0) {
 			return;
 		}
-		const srv = this.server;
-		this.server = null;
+		const toClose = this.servers;
+		this.servers = [];
+		this.listeningUrls = [];
 		this.boundPort = 0;
-		await new Promise<void>((resolve) => {
-			srv.close(() => resolve());
-		});
+		await Promise.all(
+			toClose.map(
+				(entry) =>
+					new Promise<void>((resolve) => {
+						entry.server.close(() => resolve());
+					}),
+			),
+		);
 	}
 }

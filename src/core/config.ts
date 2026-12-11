@@ -34,6 +34,8 @@ export interface CoreConfig {
 	workspaceRoot: string;
 	daemonEnabled: boolean;
 	daemonHost: string;
+	/** Optional explicit list of interfaces to listen on simultaneously (e.g. ['127.0.0.1', '10.8.0.1']). Never implicitly binds 0.0.0.0. */
+	daemonBindHosts: string[];
 	daemonPort: number;
 	daemonToken: string;
 	lockLeaseMs: number;
@@ -51,6 +53,12 @@ export interface CoreConfig {
 	ollamaModel: string;
 	kanbanFilePath: string;
 	githubRepo: string;
+	/** Additional GitHub repositories (owner/repo) to aggregate in Kanban. */
+	githubRepos: string[];
+	/** GitHub Projects v2 references (e.g. 'owner/projects/1', 'AnnonyWOLFRODA/1', or project URL) to aggregate. */
+	githubProjects: string[];
+	/** Whether to auto-discover GitHub repos from `.gitmodules` submodules in the workspace. */
+	githubAutoDiscoverSubmodules: boolean;
 	linearApiKey: string;
 	notionApiKey: string;
 	notionDatabaseId: string;
@@ -87,6 +95,7 @@ export const DEFAULT_CORE_CONFIG: CoreConfig = {
 	workspaceRoot: '',
 	daemonEnabled: true,
 	daemonHost: '127.0.0.1',
+	daemonBindHosts: [],
 	daemonPort: 4848,
 	daemonToken: '',
 	lockLeaseMs: 15000,
@@ -104,6 +113,9 @@ export const DEFAULT_CORE_CONFIG: CoreConfig = {
 	ollamaModel: 'qwen2.5-coder:7b',
 	kanbanFilePath: '',
 	githubRepo: '',
+	githubRepos: [],
+	githubProjects: [],
+	githubAutoDiscoverSubmodules: true,
 	linearApiKey: '',
 	notionApiKey: '',
 	notionDatabaseId: '',
@@ -515,6 +527,52 @@ function envBool(...keys: string[]): boolean | undefined {
 	return undefined;
 }
 
+function envList(...keys: string[]): string[] | undefined {
+	for (const key of keys) {
+		const v = process.env[key];
+		if (v !== undefined) {
+			return v
+				.split(/[,\n;]+/)
+				.map((s) => s.trim())
+				.filter(Boolean);
+		}
+	}
+	return undefined;
+}
+
+export function resolveDaemonBindHosts(
+	cfg: Pick<CoreConfig, 'daemonHost' | 'daemonBindHosts'>,
+	overrideHost?: string,
+	overrideBindHosts?: string[],
+): string[] {
+	const raw =
+		overrideBindHosts && overrideBindHosts.length > 0
+			? overrideBindHosts
+			: overrideHost && overrideHost.trim()
+				? [overrideHost.trim()]
+				: cfg.daemonBindHosts && cfg.daemonBindHosts.length > 0
+					? cfg.daemonBindHosts
+					: [cfg.daemonHost || '127.0.0.1'];
+	const deduped: string[] = [];
+	for (const item of raw) {
+		const trimmed = String(item || '').trim();
+		if (trimmed && !deduped.includes(trimmed)) {
+			deduped.push(trimmed);
+		}
+	}
+	return deduped.length > 0 ? deduped : ['127.0.0.1'];
+}
+
+export function isLoopbackHostAddress(host: string): boolean {
+	const h = host.trim().toLowerCase().replace(/^\[|\]$/g, '');
+	return h === '127.0.0.1' || h === 'localhost' || h === '::1' || h === '::ffff:127.0.0.1';
+}
+
+export function isWildcardHostAddress(host: string): boolean {
+	const h = host.trim().toLowerCase().replace(/^\[|\]$/g, '');
+	return h === '0.0.0.0' || h === '::' || h === '*';
+}
+
 export function loadCoreConfig(workspaceRoot?: string): CoreConfig {
 	const fileCfg = readJsonFileSafe(coreConfigPath());
 	const effectiveWorkspace =
@@ -586,6 +644,9 @@ export function loadCoreConfig(workspaceRoot?: string): CoreConfig {
 			envStr('ASK_DAEMON_HOST', 'COCRUTV_DAEMON_HOST') ??
 			fileCfg.daemonHost ??
 			DEFAULT_CORE_CONFIG.daemonHost,
+		daemonBindHosts:
+			envList('ASK_DAEMON_BIND_HOSTS') ??
+			(Array.isArray(fileCfg.daemonBindHosts) ? fileCfg.daemonBindHosts.map(String).filter(Boolean) : DEFAULT_CORE_CONFIG.daemonBindHosts),
 		daemonPort:
 			envNum('ASK_DAEMON_PORT', 'COCRUTV_DAEMON_PORT') ??
 			fileCfg.daemonPort ??
@@ -641,6 +702,16 @@ export function loadCoreConfig(workspaceRoot?: string): CoreConfig {
 			envStr('ASK_GITHUB_REPO', 'COCRUTV_GITHUB_REPO') ??
 			fileCfg.githubRepo ??
 			DEFAULT_CORE_CONFIG.githubRepo,
+		githubRepos:
+			envList('ASK_GITHUB_REPOS') ??
+			(Array.isArray(fileCfg.githubRepos) ? fileCfg.githubRepos.map(String).filter(Boolean) : DEFAULT_CORE_CONFIG.githubRepos),
+		githubProjects:
+			envList('ASK_GITHUB_PROJECTS') ??
+			(Array.isArray(fileCfg.githubProjects) ? fileCfg.githubProjects.map(String).filter(Boolean) : DEFAULT_CORE_CONFIG.githubProjects),
+		githubAutoDiscoverSubmodules:
+			envBool('ASK_GITHUB_AUTO_DISCOVER_SUBMODULES') ??
+			fileCfg.githubAutoDiscoverSubmodules ??
+			DEFAULT_CORE_CONFIG.githubAutoDiscoverSubmodules,
 		linearApiKey:
 			envStr('ASK_LINEAR_API_KEY', 'LINEAR_API_KEY') ??
 			fileCfg.linearApiKey ??
@@ -666,6 +737,7 @@ export function redactSecrets(input: string): string {
 		.replace(/\b(?:ntn|secret)_[A-Za-z0-9_-]{12,}/g, '[REDACTED]')
 		.replace(/\bgh[pousr]_[A-Za-z0-9_]{12,}/g, '[REDACTED]')
 		.replace(/\bgithub_pat_[A-Za-z0-9_]{12,}/g, '[REDACTED]')
+		.replace(/\bask_[A-Za-z0-9_-]{12,}/g, '[REDACTED]')
 		.replace(/\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi, 'Bearer [REDACTED]')
 		.replace(
 			/(\b(?:api[_-]?key|token|secret|password|authorization|authToken|peerToken)\b\s*[=:"']+\s*)[A-Za-z0-9._~+/-]{8,}/gi,

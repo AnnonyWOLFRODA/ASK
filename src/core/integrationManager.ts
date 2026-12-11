@@ -10,6 +10,7 @@ import type { CocrutvCore } from './daemon';
 import { checkInstallationCompatibility, getStableBinDir } from './kitManager';
 
 export type IntegrationScope = 'workspace' | 'global';
+export type IntegrationTarget = 'claude-hooks' | 'claude-mcp' | 'codex-hooks' | 'codex-mcp';
 
 export interface IntegrationOptions {
 	scope: IntegrationScope;
@@ -19,6 +20,10 @@ export interface IntegrationOptions {
 	codexDir?: string;
 	cliScriptPath?: string;
 	mcpScriptPath?: string;
+	/** Optional subset of integrations to configure (default: all four). */
+	targets?: IntegrationTarget[];
+	/** Prefer stable installed launchers in `~/.ask/bin/` when available (default: true when no explicit script path is provided). */
+	preferStableLaunchers?: boolean;
 }
 
 export interface IntegrationFilePlan {
@@ -86,6 +91,9 @@ export interface DaemonProcessStatus {
 	startedAt?: number;
 	logPath?: string;
 	url?: string;
+	listeningUrls?: string[];
+	activeMissions?: number;
+	version?: string;
 }
 
 export interface DoctorCheckItem {
@@ -141,21 +149,30 @@ function toForwardSlashes(p: string): string {
 export function resolveDistScripts(
 	explicitCli?: string,
 	explicitMcp?: string,
+	preferStableLaunchers = false,
 ): { cliScriptPath: string; mcpScriptPath: string } {
+	const stableBin = getStableBinDir();
+	const stableCliCjs = path.join(stableBin, 'ask.cjs');
+	const stableMcpCjs = path.join(stableBin, 'ask-mcp.cjs');
+
 	const cliCandidates = [
 		explicitCli,
+		...(preferStableLaunchers ? [stableCliCjs] : []),
 		path.resolve(__dirname, 'cli.js'),
 		path.resolve(__dirname, '..', '..', 'dist', 'cli.js'),
 		path.resolve(__dirname, '..', 'dist', 'cli.js'),
 		path.resolve(process.cwd(), 'dist', 'cli.js'),
+		stableCliCjs,
 	].filter((c): c is string => Boolean(c));
 
 	const mcpCandidates = [
 		explicitMcp,
+		...(preferStableLaunchers ? [stableMcpCjs] : []),
 		path.resolve(__dirname, 'mcp-server.js'),
 		path.resolve(__dirname, '..', '..', 'dist', 'mcp-server.js'),
 		path.resolve(__dirname, '..', 'dist', 'mcp-server.js'),
 		path.resolve(process.cwd(), 'dist', 'mcp-server.js'),
+		stableMcpCjs,
 	].filter((c): c is string => Boolean(c));
 
 	const cliScriptPath = cliCandidates.find((p) => fs.existsSync(p)) ?? cliCandidates[0];
@@ -483,13 +500,24 @@ function buildUnifiedDiffPreview(filePath: string, before: string, after: string
 
 export function planIntegration(options: IntegrationOptions): IntegrationPlan {
 	const workspaceRoot = path.resolve(options.workspaceRoot || process.cwd());
+	const useStable =
+		options.preferStableLaunchers !== undefined
+			? options.preferStableLaunchers
+			: !options.cliScriptPath && !options.mcpScriptPath;
 	const { cliScriptPath, mcpScriptPath } = resolveDistScripts(
 		options.cliScriptPath,
 		options.mcpScriptPath,
+		useStable,
 	);
 	const claudeDir = options.claudeDir || path.join(os.homedir(), '.claude');
 	const claudeJsonPath = options.claudeJsonPath || path.join(os.homedir(), '.claude.json');
 	const codexDir = options.codexDir || path.join(os.homedir(), '.codex');
+
+	const enabledTargets = new Set<IntegrationTarget>(
+		options.targets && options.targets.length > 0
+			? options.targets
+			: ['claude-hooks', 'claude-mcp', 'codex-hooks', 'codex-mcp'],
+	);
 
 	const targets =
 		options.scope === 'global'
@@ -509,64 +537,72 @@ export function planIntegration(options: IntegrationOptions): IntegrationPlan {
 	const files: IntegrationFilePlan[] = [];
 
 	// 1. Claude Code Hooks (settings.json)
-	const claudeHooksState = readJsonOrEmpty(targets.claudeHooksPath);
-	const mergedClaudeHooks = mergeHooksFile(claudeHooksState.obj, cliScriptPath);
-	const claudeHooksAfter = `${JSON.stringify(mergedClaudeHooks, null, 2)}\n`;
-	files.push({
-		label: 'Claude Code Hooks',
-		targetPath: targets.claudeHooksPath,
-		format: 'json',
-		existed: claudeHooksState.existed,
-		changed: claudeHooksState.raw !== claudeHooksAfter,
-		beforeContent: claudeHooksState.raw,
-		afterContent: claudeHooksAfter,
-		diffPreview: buildUnifiedDiffPreview(targets.claudeHooksPath, claudeHooksState.raw, claudeHooksAfter),
-	});
+	if (enabledTargets.has('claude-hooks')) {
+		const claudeHooksState = readJsonOrEmpty(targets.claudeHooksPath);
+		const mergedClaudeHooks = mergeHooksFile(claudeHooksState.obj, cliScriptPath);
+		const claudeHooksAfter = `${JSON.stringify(mergedClaudeHooks, null, 2)}\n`;
+		files.push({
+			label: 'Claude Code Hooks',
+			targetPath: targets.claudeHooksPath,
+			format: 'json',
+			existed: claudeHooksState.existed,
+			changed: claudeHooksState.raw !== claudeHooksAfter,
+			beforeContent: claudeHooksState.raw,
+			afterContent: claudeHooksAfter,
+			diffPreview: buildUnifiedDiffPreview(targets.claudeHooksPath, claudeHooksState.raw, claudeHooksAfter),
+		});
+	}
 
 	// 2. Claude Code MCP (.mcp.json or ~/.claude.json)
-	const claudeMcpState = readJsonOrEmpty(targets.claudeMcpPath);
-	const mergedClaudeMcp = mergeMcpJson(claudeMcpState.obj, mcpScriptPath);
-	const claudeMcpAfter = `${JSON.stringify(mergedClaudeMcp, null, 2)}\n`;
-	files.push({
-		label: 'Claude Code MCP',
-		targetPath: targets.claudeMcpPath,
-		format: 'json',
-		existed: claudeMcpState.existed,
-		changed: claudeMcpState.raw !== claudeMcpAfter,
-		beforeContent: claudeMcpState.raw,
-		afterContent: claudeMcpAfter,
-		diffPreview: buildUnifiedDiffPreview(targets.claudeMcpPath, claudeMcpState.raw, claudeMcpAfter),
-	});
+	if (enabledTargets.has('claude-mcp')) {
+		const claudeMcpState = readJsonOrEmpty(targets.claudeMcpPath);
+		const mergedClaudeMcp = mergeMcpJson(claudeMcpState.obj, mcpScriptPath);
+		const claudeMcpAfter = `${JSON.stringify(mergedClaudeMcp, null, 2)}\n`;
+		files.push({
+			label: 'Claude Code MCP',
+			targetPath: targets.claudeMcpPath,
+			format: 'json',
+			existed: claudeMcpState.existed,
+			changed: claudeMcpState.raw !== claudeMcpAfter,
+			beforeContent: claudeMcpState.raw,
+			afterContent: claudeMcpAfter,
+			diffPreview: buildUnifiedDiffPreview(targets.claudeMcpPath, claudeMcpState.raw, claudeMcpAfter),
+		});
+	}
 
 	// 3. Codex Hooks (hooks.json)
-	const codexHooksState = readJsonOrEmpty(targets.codexHooksPath);
-	const mergedCodexHooks = mergeHooksFile(codexHooksState.obj, cliScriptPath);
-	const codexHooksAfter = `${JSON.stringify(mergedCodexHooks, null, 2)}\n`;
-	files.push({
-		label: 'Codex CLI Hooks',
-		targetPath: targets.codexHooksPath,
-		format: 'json',
-		existed: codexHooksState.existed,
-		changed: codexHooksState.raw !== codexHooksAfter,
-		beforeContent: codexHooksState.raw,
-		afterContent: codexHooksAfter,
-		diffPreview: buildUnifiedDiffPreview(targets.codexHooksPath, codexHooksState.raw, codexHooksAfter),
-	});
+	if (enabledTargets.has('codex-hooks')) {
+		const codexHooksState = readJsonOrEmpty(targets.codexHooksPath);
+		const mergedCodexHooks = mergeHooksFile(codexHooksState.obj, cliScriptPath);
+		const codexHooksAfter = `${JSON.stringify(mergedCodexHooks, null, 2)}\n`;
+		files.push({
+			label: 'Codex CLI Hooks',
+			targetPath: targets.codexHooksPath,
+			format: 'json',
+			existed: codexHooksState.existed,
+			changed: codexHooksState.raw !== codexHooksAfter,
+			beforeContent: codexHooksState.raw,
+			afterContent: codexHooksAfter,
+			diffPreview: buildUnifiedDiffPreview(targets.codexHooksPath, codexHooksState.raw, codexHooksAfter),
+		});
+	}
 
 	// 4. Codex MCP (config.toml)
-	const codexTomlExisted = fs.existsSync(targets.codexConfigPath);
-	const codexTomlBefore = codexTomlExisted ? fs.readFileSync(targets.codexConfigPath, 'utf-8') : '';
-	const codexTomlAfter = mergeCodexToml(codexTomlBefore, mcpScriptPath);
-	files.push({
-		label: 'Codex CLI MCP',
-		targetPath: targets.codexConfigPath,
-		format: 'toml',
-		existed: codexTomlExisted,
-		changed: codexTomlBefore !== codexTomlAfter,
-		beforeContent: codexTomlBefore,
-		afterContent: codexTomlAfter,
-		diffPreview: buildUnifiedDiffPreview(targets.codexConfigPath, codexTomlBefore, codexTomlAfter),
-	});
+	if (enabledTargets.has('codex-mcp')) {
+		const codexTomlExisted = fs.existsSync(targets.codexConfigPath);
+		const codexTomlBefore = codexTomlExisted ? fs.readFileSync(targets.codexConfigPath, 'utf-8') : '';
+		const codexTomlAfter = mergeCodexToml(codexTomlBefore, mcpScriptPath);
+		files.push({
+			label: 'Codex CLI MCP',
+			targetPath: targets.codexConfigPath,
+			format: 'toml',
+			existed: codexTomlExisted,
+			changed: codexTomlBefore !== codexTomlAfter,
+			beforeContent: codexTomlBefore,
+			afterContent: codexTomlAfter,
+			diffPreview: buildUnifiedDiffPreview(targets.codexConfigPath, codexTomlBefore, codexTomlAfter),
+		});
+	}
 
 	return {
 		scope: options.scope,
@@ -725,19 +761,48 @@ function isPidAlive(pid: number): boolean {
 	}
 }
 
-function probeDaemonHealth(host: string, port: number, timeoutMs = 1200): Promise<boolean> {
+function probeDaemonHealthInfo(
+	host: string,
+	port: number,
+	timeoutMs = 1200,
+): Promise<{ healthy: boolean; version?: string; activeMissions?: number; listeningUrls?: string[] }> {
 	const connectHost = host === '0.0.0.0' || host === '::' ? '127.0.0.1' : host;
 	return new Promise((resolve) => {
 		const req = http.get(`http://${connectHost}:${port}/api/v1/health`, { timeout: timeoutMs }, (res) => {
-			res.resume();
-			resolve(res.statusCode === 200);
+			let body = '';
+			res.on('data', (c) => (body += c.toString()));
+			res.on('end', () => {
+				if (res.statusCode !== 200) {
+					resolve({ healthy: false });
+					return;
+				}
+				try {
+					const parsed = JSON.parse(body) as {
+						version?: string;
+						activeMissions?: number;
+						listeningUrls?: string[];
+					};
+					resolve({
+						healthy: true,
+						version: parsed.version,
+						activeMissions: typeof parsed.activeMissions === 'number' ? parsed.activeMissions : undefined,
+						listeningUrls: Array.isArray(parsed.listeningUrls) ? parsed.listeningUrls : undefined,
+					});
+				} catch {
+					resolve({ healthy: true });
+				}
+			});
 		});
-		req.on('error', () => resolve(false));
+		req.on('error', () => resolve({ healthy: false }));
 		req.on('timeout', () => {
 			req.destroy();
-			resolve(false);
+			resolve({ healthy: false });
 		});
 	});
+}
+
+function probeDaemonHealth(host: string, port: number, timeoutMs = 1200): Promise<boolean> {
+	return probeDaemonHealthInfo(host, port, timeoutMs).then((r) => r.healthy);
 }
 
 export async function getDaemonProcessStatus(
@@ -750,17 +815,20 @@ export async function getDaemonProcessStatus(
 		try {
 			const meta = JSON.parse(fs.readFileSync(metaPath, 'utf-8')) as DaemonRuntimeInfo;
 			const alive = isPidAlive(meta.pid);
-			const healthy = await probeDaemonHealth(meta.host, meta.port);
-			if (alive || healthy) {
+			const probe = await probeDaemonHealthInfo(meta.host, meta.port);
+			if (alive || probe.healthy) {
 				return {
-					running: alive || healthy,
-					healthy,
+					running: alive || probe.healthy,
+					healthy: probe.healthy,
 					pid: alive ? meta.pid : undefined,
 					host: meta.host,
 					port: meta.port,
 					startedAt: meta.startedAt,
 					logPath: meta.logPath,
 					url: `http://${meta.host === '0.0.0.0' ? '127.0.0.1' : meta.host}:${meta.port}`,
+					listeningUrls: probe.listeningUrls,
+					activeMissions: probe.activeMissions,
+					version: probe.version,
 				};
 			}
 			// Stale metadata cleanup
@@ -770,20 +838,24 @@ export async function getDaemonProcessStatus(
 		}
 	}
 
-	const fallbackHealthy = await probeDaemonHealth(defaultHost, defaultPort);
+	const fallback = await probeDaemonHealthInfo(defaultHost, defaultPort);
 	return {
-		running: fallbackHealthy,
-		healthy: fallbackHealthy,
+		running: fallback.healthy,
+		healthy: fallback.healthy,
 		host: defaultHost,
 		port: defaultPort,
-		url: fallbackHealthy
+		url: fallback.healthy
 			? `http://${defaultHost === '0.0.0.0' ? '127.0.0.1' : defaultHost}:${defaultPort}`
 			: undefined,
+		listeningUrls: fallback.listeningUrls,
+		activeMissions: fallback.activeMissions,
+		version: fallback.version,
 	};
 }
 
 export async function startBackgroundDaemon(options: {
 	host: string;
+	bindHosts?: string[];
 	port: number;
 	token?: string;
 	cliScriptPath?: string;
@@ -816,6 +888,9 @@ export async function startBackgroundDaemon(options: {
 	}
 	if (options.token) {
 		childEnv.ASK_DAEMON_TOKEN = options.token;
+	}
+	if (options.bindHosts && options.bindHosts.length > 0) {
+		childEnv.ASK_DAEMON_BIND_HOSTS = options.bindHosts.join(',');
 	}
 	if (isElectron) {
 		const nodeProbe = await checkCliCommand('node', ['--version']);

@@ -339,6 +339,47 @@ export const ASK_MCP_TOOLS: McpToolDefinition[] = [
 			},
 		},
 	},
+	{
+		name: 'ask_list_mandates',
+		description: 'Lists active persistent authorization mandates granted by the human operator (read-only; agents cannot self-grant mandates).',
+		inputSchema: {
+			type: 'object',
+			properties: {
+				includeInactive: { type: 'boolean' },
+			},
+		},
+	},
+	{
+		name: 'ask_reconcile_task',
+		description: 'Reconciles a mission task completed externally ONLY after verifying real Git commit, file artifact SHA-256, or verification command evidence.',
+		inputSchema: {
+			type: 'object',
+			required: ['missionId', 'taskId', 'summary'],
+			properties: {
+				missionId: { type: 'string' },
+				taskId: { type: 'string' },
+				summary: { type: 'string' },
+				commitSha: { type: 'string' },
+				artifactPaths: { type: 'array', items: { type: 'string' } },
+				verificationCommand: { type: 'string' },
+				runQualification: { type: 'boolean' },
+			},
+		},
+	},
+	{
+		name: 'ask_close_mission',
+		description: 'Cleanly closes an abandoned, superseded, or partially completed mission without falsifying incomplete tasks.',
+		inputSchema: {
+			type: 'object',
+			required: ['missionId', 'reason'],
+			properties: {
+				missionId: { type: 'string' },
+				reason: { type: 'string', enum: ['abandoned', 'superseded', 'partial_complete'] },
+				note: { type: 'string' },
+				supersededByMissionId: { type: 'string' },
+			},
+		},
+	},
 ];
 
 /** @deprecated Temporary compatibility alias — use `ASK_MCP_TOOLS`. */
@@ -931,6 +972,40 @@ export class McpServer {
 						limit: typeof args.limit === 'number' ? args.limit : 100,
 					}),
 				};
+
+			case 'ask_list_mandates':
+				return {
+					readOnlyForAgents: true,
+					mandates: this.core.orchestrator.mandates.listMandates(args.includeInactive ? undefined : 'active'),
+				};
+
+			case 'ask_reconcile_task':
+				return this.core.orchestrator.reconcileExternalTask(
+					String(args.missionId ?? ''),
+					String(args.taskId ?? ''),
+					{
+						note: String(args.summary ?? args.note ?? 'Externally completed task'),
+						actorId: 'mcp',
+						commitSha: args.commitSha ? String(args.commitSha) : undefined,
+						artifactPaths: Array.isArray(args.artifactPaths) ? args.artifactPaths.map(String) : undefined,
+						verificationCommand: args.verificationCommand ? String(args.verificationCommand) : undefined,
+						runTaskQualification: args.runQualification !== false,
+					},
+				);
+
+			case 'ask_close_mission': {
+				const rawReason = String(args.reason ?? 'abandoned');
+				const reason =
+					rawReason === 'abandoned' || rawReason === 'superseded' || rawReason === 'partial_complete'
+						? rawReason
+						: 'abandoned';
+				return this.core.orchestrator.closeMission(String(args.missionId ?? ''), {
+					reason,
+					note: args.note ? String(args.note) : 'Closed via MCP',
+					supersededByMissionId: args.supersededByMissionId ? String(args.supersededByMissionId) : undefined,
+					closedBy: 'mcp',
+				});
+			}
 
 			default:
 				throw new Error(`Unknown tool: ${rawName}`);

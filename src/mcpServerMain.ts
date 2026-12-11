@@ -1,15 +1,31 @@
 #!/usr/bin/env node
 import { CocrutvCore } from './core/daemon';
 
-const core = new CocrutvCore();
-const stop = core.mcp.startStdio();
+let started = false;
 
-const shutdown = () => {
-	stop();
-	core.dispose();
-	process.exit(0);
-};
+export function startMcpServerMain(): void {
+	if (started) {
+		return;
+	}
+	started = true;
+	const core = new CocrutvCore();
+	const stop = core.mcp.startStdio();
 
-process.on('SIGINT', shutdown);
-process.on('SIGTERM', shutdown);
-process.stdin.on('end', shutdown);
+	const shutdown = () => {
+		stop();
+		core.dispose();
+		process.exit(0);
+	};
+
+	process.on('SIGINT', shutdown);
+	process.on('SIGTERM', shutdown);
+	process.stdin.on('end', shutdown);
+}
+
+export function main(): void {
+	startMcpServerMain();
+}
+
+if (require.main === module) {
+	startMcpServerMain();
+}

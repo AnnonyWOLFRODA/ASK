@@ -30,6 +30,19 @@ export type AgentSessionIndicator =
 	| 'failed'
 	| 'disconnected';
 
+export type AgentEntityKind =
+	| 'live_process'
+	| 'zombie_process'
+	| 'logical_session'
+	| 'orchestrated_agent'
+	| 'external_agent'
+	| 'active_task'
+	| 'disconnected_session'
+	| 'completed_session'
+	| 'unknown';
+
+export type AgentControlAction = 'pause' | 'stop' | 'approve' | 'reject' | 'mark_read' | 'inspect';
+
 export interface PendingApproval {
 	id: string;
 	prompt: string;
@@ -49,6 +62,18 @@ export interface AgentSession {
 	provider: ProviderId | 'unknown';
 	source: 'process' | 'hook' | 'mcp' | 'daemon' | 'vscode';
 	pid?: number;
+	/** Stable process birth fingerprint (epoch seconds or OS CreationDate) used to detect OS PID reuse. */
+	pidStartTime?: string;
+	/** Redacted executable/command fingerprint for PID-reuse detection. */
+	commandFingerprint?: string;
+	/** True when OS reports the process in Z/X zombie state (cannot be paused/stopped). */
+	isZombie?: boolean;
+	/** Explicit classification distinguishing live processes, zombies, orchestrated agents, external agents, and history. */
+	entityKind?: AgentEntityKind;
+	/** Strictly true ONLY for live/active sessions — never true for completed, stopped, disconnected, or zombie sessions. */
+	isActive?: boolean;
+	/** Controls genuinely applicable to this entity in its current state (prevents inapplicable Pause/Stop buttons). */
+	allowedControls?: AgentControlAction[];
 	workspace: string;
 	cwd: string;
 	status: AgentStatus;
@@ -64,6 +89,86 @@ export interface AgentSession {
 	pendingApproval?: PendingApproval;
 	startedAt: number;
 	updatedAt: number;
+}
+
+/**
+ * Classifies an agent session into an explicit entity kind, computes strict active/historical status,
+ * and derives the exact set of applicable controls (never offering Pause/Stop on zombies or history).
+ */
+export function classifyAgentSession(
+	agent: AgentSession,
+	now = Date.now(),
+	staleTtlMs = 5 * 60 * 1000,
+): { entityKind: AgentEntityKind; isActive: boolean; allowedControls: AgentControlAction[] } {
+	const controls: AgentControlAction[] = ['inspect'];
+	const isTerminal =
+		agent.status === 'completed' || agent.status === 'stopped' || agent.status === 'disconnected';
+	const isOrchestrated = agent.id.startsWith('ask:');
+	const isFresh = now - agent.updatedAt < staleTtlMs;
+
+	if (agent.isZombie) {
+		return { entityKind: 'zombie_process', isActive: false, allowedControls: controls };
+	}
+
+	if (agent.status === 'completed') {
+		if (agent.unreadCompletion && agent.stateConfidence === 'confirmed') {
+			controls.push('mark_read');
+		}
+		return { entityKind: 'completed_session', isActive: false, allowedControls: controls };
+	}
+
+	if (agent.status === 'disconnected' || agent.status === 'stopped') {
+		return { entityKind: 'disconnected_session', isActive: false, allowedControls: controls };
+	}
+
+	// Stale non-orchestrated sessions that have not reported in staleTtlMs are historical, not active.
+	if (!isOrchestrated && !isFresh && agent.status === 'idle') {
+		return { entityKind: 'disconnected_session', isActive: false, allowedControls: controls };
+	}
+
+	const isActive = !isTerminal && (isOrchestrated || isFresh || agent.status === 'waiting_approval');
+
+	let entityKind: AgentEntityKind;
+	if (isOrchestrated) {
+		entityKind = agent.taskId && (agent.status === 'executing_tool' || agent.status === 'thinking')
+			? 'active_task'
+			: 'orchestrated_agent';
+	} else if (agent.source === 'process') {
+		entityKind = agent.pid ? 'live_process' : 'external_agent';
+	} else if (agent.source === 'hook' || agent.source === 'mcp' || agent.source === 'vscode') {
+		entityKind =
+			agent.taskId && (agent.status === 'executing_tool' || agent.status === 'thinking')
+				? 'active_task'
+				: agent.status === 'idle'
+					? 'logical_session'
+					: 'external_agent';
+	} else if (agent.source === 'daemon') {
+		entityKind = 'logical_session';
+	} else {
+		entityKind = 'unknown';
+	}
+
+	if (
+		agent.status === 'waiting_approval' &&
+		agent.stateConfidence === 'confirmed' &&
+		agent.pendingApproval &&
+		!agent.pendingApproval.decision
+	) {
+		controls.push('approve', 'reject');
+	}
+
+	if (isActive) {
+		if (isOrchestrated) {
+			controls.push('pause', 'stop');
+		} else if (agent.source === 'process' && agent.pid && !agent.isZombie) {
+			// External OS process can be sent SIGTERM (stop), but ASK cannot pause arbitrary external CLIs reliably
+			controls.push('stop');
+		} else if ((agent.source === 'mcp' || agent.source === 'daemon' || agent.source === 'hook') && agent.status !== 'idle') {
+			controls.push('pause', 'stop');
+		}
+	}
+
+	return { entityKind, isActive, allowedControls: controls };
 }
 
 /**
@@ -119,6 +224,9 @@ export interface DiscoveredProcess {
 	commandLine: string;
 	activeChildCommand?: string;
 	provider: ProviderId | 'unknown';
+	processState?: string;
+	isZombie?: boolean;
+	pidStartTime?: string;
 }
 
 export interface ClaudeSessionFileMeta {
@@ -176,17 +284,39 @@ const KNOWN_AGENT_EXECUTABLES: Array<{ pattern: RegExp; provider: ProviderId; la
 const EXCLUDED_SHELL_OR_HELPER_EXECUTABLES =
 	/^(?:bash|sh|zsh|fish|dash|cmd|powershell|pwsh|conhost|git|rg|grep|findstr|codex-computer-use-swift|codex-windows-sandbox-service|chatgpt)(?:\.exe)?$/i;
 
+function isProcessPidZombie(pid: number | undefined): boolean {
+	if (!pid || pid <= 0 || process.platform !== 'linux') {
+		return false;
+	}
+	try {
+		const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf-8');
+		const closeParen = stat.lastIndexOf(')');
+		if (closeParen >= 0) {
+			const stateChar = stat.slice(closeParen + 2, closeParen + 3);
+			return stateChar === 'Z' || stateChar === 'X';
+		}
+	} catch {
+		return false;
+	}
+	return false;
+}
+
 function isProcessPidAlive(pid: number | undefined): boolean {
 	if (!pid || pid <= 0) {
 		return false;
 	}
 	try {
 		process.kill(pid, 0);
-		return true;
 	} catch (err) {
 		const code = (err as NodeJS.ErrnoException)?.code;
-		return code === 'EPERM';
+		if (code !== 'EPERM') {
+			return false;
+		}
 	}
+	if (isProcessPidZombie(pid)) {
+		return false;
+	}
+	return true;
 }
 
 function extractExecutableBasename(rawToken: string): string {
@@ -378,12 +508,15 @@ export function readLatestCodexSessionMeta(codexDir = path.join(os.homedir(), '.
 interface RawProcessRow {
 	pid: number;
 	ppid?: number;
+	state?: string;
+	startTime?: string;
 	name: string;
 	cmd: string;
 }
 
 /**
  * Pure parser for process scan lines from Windows CIM JSON or POSIX `ps` output.
+ * Supports Linux/macOS zombie detection (`STAT` starting with `Z`/`X`) and start-time fingerprinting for PID reuse.
  */
 export function parseProcessScanOutput(raw: string, platform = process.platform): DiscoveredProcess[] {
 	const trimmed = raw.trim();
@@ -402,8 +535,9 @@ export function parseProcessScanOutput(raw: string, platform = process.platform)
 				const ppid = item.ParentProcessId !== undefined ? Number(item.ParentProcessId) : undefined;
 				const name = String(item.Name ?? item.name ?? '');
 				const cmd = String(item.CommandLine ?? item.commandLine ?? name);
+				const startTime = item.CreationDate ? String(item.CreationDate) : undefined;
 				if (pid && cmd) {
-					rawRows.push({ pid, ppid: Number.isFinite(ppid) ? ppid : undefined, name, cmd });
+					rawRows.push({ pid, ppid: Number.isFinite(ppid) ? ppid : undefined, startTime, name, cmd });
 				}
 			}
 		} catch {
@@ -412,8 +546,40 @@ export function parseProcessScanOutput(raw: string, platform = process.platform)
 	}
 
 	if (rawRows.length === 0) {
+		const nowSec = Math.floor(Date.now() / 1000);
 		for (const line of trimmed.split(/\r?\n/)) {
-			const withPpid = line.trim().match(/^(\d+)\s+(\d+)\s+(\S+)\s+(.*)$/);
+			const t = line.trim();
+			if (!t || /^PID\b/i.test(t)) {
+				continue;
+			}
+			// Extended format: pid ppid stat etimes comm args
+			const extended = t.match(/^(\d+)\s+(\d+)\s+([A-Za-z][A-Za-z0-9+<sNl]*)\s+(\d+)\s+(\S+)\s+(.*)$/);
+			if (extended) {
+				const etimes = Number(extended[4]);
+				const birthBucket = Number.isFinite(etimes) ? String(Math.round((nowSec - etimes) / 10) * 10) : undefined;
+				rawRows.push({
+					pid: Number(extended[1]),
+					ppid: Number(extended[2]),
+					state: extended[3],
+					startTime: birthBucket,
+					name: extended[5],
+					cmd: extended[6],
+				});
+				continue;
+			}
+			// Format with stat: pid ppid stat comm args
+			const withStat = t.match(/^(\d+)\s+(\d+)\s+([RSDTZtWXIK][A-Za-z0-9+<sNl]*)\s+(\S+)\s+(.*)$/);
+			if (withStat) {
+				rawRows.push({
+					pid: Number(withStat[1]),
+					ppid: Number(withStat[2]),
+					state: withStat[3],
+					name: withStat[4],
+					cmd: withStat[5],
+				});
+				continue;
+			}
+			const withPpid = t.match(/^(\d+)\s+(\d+)\s+(\S+)\s+(.*)$/);
 			if (withPpid) {
 				rawRows.push({
 					pid: Number(withPpid[1]),
@@ -423,7 +589,7 @@ export function parseProcessScanOutput(raw: string, platform = process.platform)
 				});
 				continue;
 			}
-			const simple = line.trim().match(/^(\d+)\s+(\S+)\s+(.*)$/);
+			const simple = t.match(/^(\d+)\s+(\S+)\s+(.*)$/);
 			if (simple) {
 				rawRows.push({
 					pid: Number(simple[1]),
@@ -438,6 +604,7 @@ export function parseProcessScanOutput(raw: string, platform = process.platform)
 	const foundByPid = new Map<number, DiscoveredProcess>();
 
 	for (const row of rawRows) {
+		const isZombie = Boolean(row.state && /^[ZX]/i.test(row.state));
 		const matched = matchAgentProcess(row.name, row.cmd);
 		if (matched) {
 			const entry: DiscoveredProcess = {
@@ -446,6 +613,9 @@ export function parseProcessScanOutput(raw: string, platform = process.platform)
 				name: matched.label,
 				commandLine: redactSecrets(row.cmd).slice(0, 240),
 				provider: matched.provider,
+				processState: row.state,
+				isZombie,
+				pidStartTime: row.startTime,
 			};
 			found.push(entry);
 			foundByPid.set(row.pid, entry);
@@ -552,6 +722,10 @@ export class AgentCoordinator {
 					parsed.stateConfidence = parsed.stateConfidence ?? derived.confidence;
 					parsed.indicator = derived.indicator;
 				}
+				const cls = classifyAgentSession(parsed, now, this.staleProcessTtlMs);
+				parsed.entityKind = cls.entityKind;
+				parsed.isActive = cls.isActive;
+				parsed.allowedControls = cls.allowedControls;
 				nextMap.set(parsed.id, parsed);
 			} catch {
 				/* ignore malformed entry */
@@ -608,6 +782,9 @@ export class AgentCoordinator {
 			provider: input.provider ?? existing?.provider ?? 'unknown',
 			source,
 			pid: input.pid ?? existing?.pid,
+			pidStartTime: input.pidStartTime ?? existing?.pidStartTime,
+			commandFingerprint: input.commandFingerprint ?? existing?.commandFingerprint,
+			isZombie: 'isZombie' in input ? Boolean(input.isZombie) : existing?.isZombie,
 			workspace: input.workspace ?? existing?.workspace ?? process.cwd(),
 			cwd: input.cwd ?? existing?.cwd ?? input.workspace ?? process.cwd(),
 			status: nextStatus,
@@ -632,9 +809,13 @@ export class AgentCoordinator {
 			startedAt: existing?.startedAt ?? input.startedAt ?? now,
 			updatedAt: now,
 		};
+		const cls = classifyAgentSession(draft, now, this.staleProcessTtlMs);
 		const next: AgentSession = {
 			...draft,
 			indicator: deriveSessionIndicator(draft).indicator,
+			entityKind: cls.entityKind,
+			isActive: cls.isActive,
+			allowedControls: cls.allowedControls,
 		};
 
 		this.persistAgent(next);
@@ -796,7 +977,15 @@ export class AgentCoordinator {
 		if (!existing) {
 			return { stopped: false, message: `Agent ${agentId} not found` };
 		}
-		if (existing.source === 'process' && existing.pid && existing.pid !== process.pid) {
+		const cls = classifyAgentSession(existing, Date.now(), this.staleProcessTtlMs);
+		if (!cls.allowedControls.includes('stop')) {
+			return {
+				stopped: false,
+				agent: existing,
+				message: `Stop is not applicable to ${existing.name} (${cls.entityKind}, status=${existing.status})`,
+			};
+		}
+		if (existing.source === 'process' && existing.pid && existing.pid !== process.pid && !existing.isZombie) {
 			try {
 				process.kill(existing.pid, 'SIGTERM');
 			} catch {
@@ -804,10 +993,19 @@ export class AgentCoordinator {
 			}
 		}
 		this.lockEngine?.releaseAgentLocks(agentId);
-		const updated: AgentSession = {
+		const now = Date.now();
+		const updatedDraft: AgentSession = {
 			...existing,
 			status: 'stopped',
-			updatedAt: Date.now(),
+			updatedAt: now,
+		};
+		const nextCls = classifyAgentSession(updatedDraft, now, this.staleProcessTtlMs);
+		const updated: AgentSession = {
+			...updatedDraft,
+			indicator: deriveSessionIndicator(updatedDraft).indicator,
+			entityKind: nextCls.entityKind,
+			isActive: nextCls.isActive,
+			allowedControls: nextCls.allowedControls,
 		};
 		this.persistAgent(updated);
 		this.onEvent?.({ type: 'agent_updated', agent: updated });
@@ -820,11 +1018,28 @@ export class AgentCoordinator {
 		if (!existing) {
 			return { paused: false, message: `Agent ${agentId} not found` };
 		}
-		const updated: AgentSession = {
+		const cls = classifyAgentSession(existing, Date.now(), this.staleProcessTtlMs);
+		if (!cls.allowedControls.includes('pause')) {
+			return {
+				paused: false,
+				agent: existing,
+				message: `Pause is not applicable to ${existing.name} (${cls.entityKind}, status=${existing.status})`,
+			};
+		}
+		const now = Date.now();
+		const updatedDraft: AgentSession = {
 			...existing,
 			status: 'blocked',
 			stepProgress: 'Paused by user',
-			updatedAt: Date.now(),
+			updatedAt: now,
+		};
+		const nextCls = classifyAgentSession(updatedDraft, now, this.staleProcessTtlMs);
+		const updated: AgentSession = {
+			...updatedDraft,
+			indicator: deriveSessionIndicator(updatedDraft).indicator,
+			entityKind: nextCls.entityKind,
+			isActive: nextCls.isActive,
+			allowedControls: nextCls.allowedControls,
 		};
 		this.persistAgent(updated);
 		this.onEvent?.({ type: 'agent_updated', agent: updated });
@@ -839,15 +1054,69 @@ export class AgentCoordinator {
 	listAgents(includeInactive = true): AgentSession[] {
 		this.syncFromStore();
 		const now = Date.now();
-		const list = Array.from(this.agents.values()).filter((a) => {
-			if (includeInactive) {
-				return true;
+		const list = Array.from(this.agents.values())
+			.map((a) => {
+				const cls = classifyAgentSession(a, now, this.staleProcessTtlMs);
+				return {
+					...a,
+					entityKind: cls.entityKind,
+					isActive: cls.isActive,
+					allowedControls: cls.allowedControls,
+				};
+			})
+			.filter((a) => (includeInactive ? true : Boolean(a.isActive)));
+		return list.sort((a, b) => {
+			const activeDiff = Number(Boolean(b.isActive)) - Number(Boolean(a.isActive));
+			if (activeDiff !== 0) {
+				return activeDiff;
 			}
-			const isTerminal = a.status === 'completed' || a.status === 'stopped' || a.status === 'disconnected';
-			const isFresh = now - a.updatedAt < this.staleProcessTtlMs;
-			return !isTerminal && isFresh;
+			return b.updatedAt - a.updatedAt;
 		});
-		return list.sort((a, b) => b.updatedAt - a.updatedAt);
+	}
+
+	/** Strictly returns ONLY live, active agents (never historical, completed, disconnected, or zombie processes). */
+	listActiveAgents(): AgentSession[] {
+		return this.listAgents(false);
+	}
+
+	/** Returns paginated historical, completed, disconnected, stopped, and zombie sessions without cluttering active views. */
+	listHistoricalAgents(options: { limit?: number; offset?: number } = {}): {
+		items: AgentSession[];
+		total: number;
+		limit: number;
+		offset: number;
+	} {
+		const limit = Math.min(500, Math.max(1, options.limit ?? 50));
+		const offset = Math.max(0, options.offset ?? 0);
+		const allHistorical = this.listAgents(true).filter((a) => !a.isActive);
+		return {
+			items: allHistorical.slice(offset, offset + limit),
+			total: allHistorical.length,
+			limit,
+			offset,
+		};
+	}
+
+	getAgentSummary(): {
+		active: number;
+		historical: number;
+		zombies: number;
+		orchestrated: number;
+		external: number;
+		total: number;
+	} {
+		const all = this.listAgents(true);
+		const active = all.filter((a) => a.isActive);
+		const zombies = all.filter((a) => a.entityKind === 'zombie_process');
+		const orchestrated = active.filter((a) => a.entityKind === 'orchestrated_agent' || a.entityKind === 'active_task');
+		return {
+			active: active.length,
+			historical: all.length - active.length,
+			zombies: zombies.length,
+			orchestrated: orchestrated.length,
+			external: active.length - orchestrated.length,
+			total: all.length,
+		};
 	}
 
 	async discoverLocalAgents(defaultWorkspace = process.cwd()): Promise<AgentSession[]> {
@@ -877,7 +1146,69 @@ export class AgentCoordinator {
 			}
 
 			seenProcIds.add(id);
-			const existing = this.agents.get(id);
+			let existing = this.agents.get(id);
+
+			// Handle OS PID reuse: if an existing record for this PID has a distinctly different start time
+			// or command fingerprint, preserve the old session in history instead of overwriting it.
+			const cmdFingerprint = proc.commandLine.slice(0, 120);
+			if (existing && existing.source === 'process') {
+				const startMismatch =
+					Boolean(existing.pidStartTime && proc.pidStartTime) &&
+					existing.pidStartTime !== proc.pidStartTime &&
+					!(
+						/^\d+$/.test(existing.pidStartTime!) &&
+						/^\d+$/.test(proc.pidStartTime!) &&
+						Math.abs(Number(existing.pidStartTime) - Number(proc.pidStartTime)) <= 20
+					);
+				const cmdMismatch =
+					Boolean(existing.commandFingerprint && cmdFingerprint) &&
+					existing.commandFingerprint !== cmdFingerprint;
+				if (startMismatch || cmdMismatch) {
+					const archivedId = `hist-${id}-${existing.startedAt}`;
+					const archivedDraft: AgentSession = {
+						...existing,
+						id: archivedId,
+						status: existing.status === 'completed' ? 'completed' : 'disconnected',
+						stepProgress: 'Archived after OS PID reuse',
+						updatedAt: existing.updatedAt,
+					};
+					const archivedCls = classifyAgentSession(archivedDraft, now, this.staleProcessTtlMs);
+					this.persistAgent({
+						...archivedDraft,
+						indicator: deriveSessionIndicator(archivedDraft).indicator,
+						entityKind: archivedCls.entityKind,
+						isActive: false,
+						allowedControls: ['inspect'],
+					});
+					this.agents.delete(id);
+					this.store?.deleteAgent(id);
+					existing = undefined;
+				}
+			}
+
+			// Zombie OS processes must NEVER appear as live controllable agents
+			if (proc.isZombie) {
+				this.lockEngine?.releaseAgentLocks(id);
+				this.registerOrUpdateAgent({
+					id,
+					name: `${proc.name} #${proc.pid} (zombie)`,
+					provider: proc.provider,
+					source: 'process',
+					pid: proc.pid,
+					pidStartTime: proc.pidStartTime,
+					commandFingerprint: cmdFingerprint,
+					isZombie: true,
+					workspace: existing?.workspace ?? defaultWorkspace,
+					cwd: existing?.cwd ?? defaultWorkspace,
+					status: 'disconnected',
+					stateConfidence: 'confirmed',
+					unreadCompletion: false,
+					currentTask: existing?.currentTask ?? proc.commandLine,
+					stepProgress: `Zombie process (OS state ${proc.processState || 'Z'}) — awaiting parent reap`,
+				});
+				continue;
+			}
+
 			const hasConfirmedApproval = existing?.status === 'waiting_approval' && existing.stateConfidence === 'confirmed';
 
 			let name = `${proc.name} #${proc.pid}`;
@@ -949,6 +1280,9 @@ export class AgentCoordinator {
 				provider: proc.provider,
 				source: 'process',
 				pid: proc.pid,
+				pidStartTime: proc.pidStartTime,
+				commandFingerprint: cmdFingerprint,
+				isZombie: false,
 				workspace,
 				cwd,
 				status,
@@ -1007,7 +1341,7 @@ export class AgentCoordinator {
 						'-NoProfile',
 						'-NonInteractive',
 						'-Command',
-						'Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,CommandLine | ConvertTo-Json -Compress',
+						'Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,CommandLine,CreationDate | ConvertTo-Json -Compress',
 					],
 					{ timeout: 5000, maxBuffer: 8 * 1024 * 1024 },
 					(err, stdout) => {
@@ -1015,9 +1349,21 @@ export class AgentCoordinator {
 					},
 				);
 			} else {
-				execFile('ps', ['-eo', 'pid,ppid,comm,args'], { timeout: 5000, maxBuffer: 8 * 1024 * 1024 }, (err, stdout) => {
-					resolve(err ? '' : stdout || '');
-				});
+				execFile(
+					'ps',
+					['-eo', 'pid=,ppid=,stat=,etimes=,comm=,args='],
+					{ timeout: 5000, maxBuffer: 8 * 1024 * 1024 },
+					(err, stdout) => {
+						if (!err && stdout && stdout.trim()) {
+							resolve(stdout);
+							return;
+						}
+						// Fallback for BSD/macOS where etimes may not be supported
+						execFile('ps', ['-eo', 'pid=,ppid=,stat=,comm=,args='], { timeout: 5000, maxBuffer: 8 * 1024 * 1024 }, (err2, stdout2) => {
+							resolve(err2 ? '' : stdout2 || '');
+						});
+					},
+				);
 			}
 		});
 	}

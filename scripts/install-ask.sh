@@ -47,7 +47,17 @@ EOF
 done
 
 if ! command -v node >/dev/null 2>&1; then
-  echo "[ASK] Error: Node.js >= 20 (recommended >= 22.5) is required on PATH." >&2
+  NVM_ROOT="${NVM_DIR:-${HOME:-}/.nvm}"
+  if [[ -d "${NVM_ROOT}/versions/node" ]]; then
+    BEST_NVM="$(ls -1 "${NVM_ROOT}/versions/node" 2>/dev/null | sort -V | tail -n 1 || true)"
+    if [[ -n "${BEST_NVM}" && -x "${NVM_ROOT}/versions/node/${BEST_NVM}/bin/node" ]]; then
+      export PATH="${NVM_ROOT}/versions/node/${BEST_NVM}/bin:${PATH}"
+    fi
+  fi
+fi
+
+if ! command -v node >/dev/null 2>&1; then
+  echo "[ASK] Error: Node.js >= 20 (recommended >= 22.5) is required on PATH or NVM." >&2
   exit 1
 fi
 
@@ -108,6 +118,14 @@ echo "[ASK] Running unified '${ACTION}'..."
 node "${DIST_CLI}" "${ACTION}"
 
 BIN_DIR="${ASK_HOME:-${COCRUTV_HOME:-$HOME/.ask}}/bin"
+# Post-install smoke verification (never trust exit code 0 alone: verify real stdout output)
+INSTALLED_VER="$("${BIN_DIR}/ask" --version 2>&1 || true)"
+if [[ -z "${INSTALLED_VER}" || "${INSTALLED_VER}" != *"ASK v"* ]]; then
+  echo "[ASK] Error: installed launcher '${BIN_DIR}/ask --version' did not produce valid version output (got: '${INSTALLED_VER}')." >&2
+  exit 1
+fi
+echo "[ASK] Verified installed launcher: ${INSTALLED_VER}"
+
 if [[ ":${PATH}:" != *":${BIN_DIR}:"* ]]; then
   echo "[ASK] Tip: Add ${BIN_DIR} to your shell PATH:"
   echo "      export PATH=\"${BIN_DIR}:\$PATH\""
