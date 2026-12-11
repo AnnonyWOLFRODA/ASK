@@ -1,5 +1,25 @@
 # Changelog
 
+## 5.1.1
+
+### Targeted Reliability & Security Hotfix (VPS Multi-Interface, Token Hygiene, HTTP 429 Backoff & Android Diagnostics)
+
+- **Multi-interface `bindHosts` Host/Origin & loopback auth consistency (`src/core/daemon.ts`).**
+  - Each HTTP listener now validates the incoming `Host` header strictly against its own bound interface and port unconditionally (even with a Bearer token): explicit non-loopback listeners (e.g. WireGuard `10.8.0.1:4848`) accept their legitimate `Host` header and native clients with no `Origin`, while rejecting DNS rebinding, wrong ports, cross-interface `Host` spoofing (`Host: 127.0.0.1:4848` on `10.8.0.1` and vice versa), `Origin: null`, unauthorized browser `Origin`, and `Sec-Fetch-Site: cross-site` with `403`.
+  - Separated explicit static `daemonToken` from auto-generated non-loopback tokens so `--bind-hosts 127.0.0.1,10.8.0.1` preserves direct local `read`/`supervise` on `127.0.0.1` while strictly enforcing Bearer/scoped token authentication on `10.8.0.1` and keeping `approve`/`admin` strictly token-gated on all interfaces.
+  - Rejected invalid Bearer/admin tokens on loopback with `401` instead of silently falling back to unauthenticated loopback.
+- **Eliminated plaintext Bearer token leak in `daemon.log` & added zero-loss primary token rotation (`src/cli.ts`, `src/core/integrationManager.ts`, `docs/NETWORK_AND_QR_PAIRING.md`).**
+  - Removed plaintext printing of auto-generated non-loopback Bearer tokens on daemon startup; `daemon.log` is opened with `0600` permissions and never receives secret tokens.
+  - Added `ask daemon rotate-token [--clear] [--json]` to rotate or clear `~/.ask/config.json` (`0600`) without touching `~/.ask/state.db`, missions, or individually revocable scoped `ask_*` tokens.
+- **HTTP 429 exponential backoff, `Retry-After`, shared cross-process cache & mutualized polling (`src/providers/claude.ts`, `src/providers/types.ts`, `src/registry.ts`, `src/core/daemon.ts`, `src/cli.ts`, `src/extension.ts`).**
+  - Parsed upstream `Retry-After` headers (delta-seconds and HTTP-date) into typed `ProviderRateLimitError` (`telemetryOnly: true`), enforced cross-process SQLite `provider_poll_guard` cache TTL (120s) and exponential backoff (120s -> 30m cap), deduplicated repeated error log lines (max 1 per 10m), and preserved the last known snapshot with its real `fetchedAt`/`freshnessMs`.
+  - Guaranteed that telemetry HTTP 429 rate limits are **never** treated as execution quota exhaustion (`100%`) or trigger false exhaustion alerts.
+  - Mutualized VS Code polling through the detached daemon (`GET /api/v1/status` / `POST /api/v1/refresh`) to stop duplicate parallel requests to Anthropic.
+- **Android pairing, EOF resilience & structured error diagnostics (`android/` v5.1.1, `versionCode = 4`).**
+  - Added `Connection: close` + automatic single retry on transient `EOFException`/`ProtocolException` (`unexpected end of stream`) for idempotent REST calls, explicit `conn.responseCode` handling on SSE, and immediate `SupervisionService` reconnect (`ACTION_RELOAD_CONFIG`) when pairing credentials change.
+  - Added `AskErrorClassifier` distinguishing `UNREACHABLE`, `TIMEOUT`, `HTTP_401_UNAUTHORIZED`, `TOKEN_EXPIRED_OR_REVOKED`, `HTTP_403_HOST_OR_ORIGIN`, `HTTP_403_INSUFFICIENT_SCOPE`, `SSE_ERROR`, `INVALID_PAIRING_URI`, and `STREAM_INTERRUPTED` with guaranteed redaction of `ask_*` and `Bearer` tokens.
+  - Hardened `PairingUriParser.parseDetailed()` against line wraps and invalid URIs, persisting and displaying paired label & scopes cleanly in Settings.
+
 ## 5.1.0
 
 ### Industrial Maturation: Reliable Launchers, Persistent Mandates, Failure Taxonomy, Multi-Interface Scoped Auth, Agent Hygiene, Multi-Project Kanban & Mission-First UX

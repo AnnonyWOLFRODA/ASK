@@ -3,7 +3,13 @@ import * as os from 'os';
 import * as path from 'path';
 import * as https from 'https';
 import { execSync } from 'child_process';
-import type { DetectionResult, ProviderSnapshot, QuotaWindow, UsageProvider } from './types';
+import {
+	ProviderRateLimitError,
+	type DetectionResult,
+	type ProviderSnapshot,
+	type QuotaWindow,
+	type UsageProvider,
+} from './types';
 
 const USAGE_URL = 'https://api.anthropic.com/api/oauth/usage';
 const BETA_HEADER = 'oauth-2025-04-20';
@@ -67,6 +73,37 @@ function readAccessToken(): string | null {
 	return readClaudeAuth()?.token ?? null;
 }
 
+/**
+ * Parses an HTTP `Retry-After` header (delta-seconds or HTTP-date) into milliseconds.
+ * Clamps valid results to `[1s, 60m]` to avoid hot loops or absurd dates.
+ */
+export function parseRetryAfterMs(
+	headerValue: string | string[] | undefined,
+	now = Date.now(),
+): number | null {
+	const raw = Array.isArray(headerValue) ? headerValue[0] : headerValue;
+	if (!raw || typeof raw !== 'string') {
+		return null;
+	}
+	const trimmed = raw.trim();
+	if (!trimmed) {
+		return null;
+	}
+	if (/^\d+$/.test(trimmed)) {
+		const seconds = Number(trimmed);
+		if (!Number.isFinite(seconds) || seconds < 0) {
+			return null;
+		}
+		return Math.min(60 * 60_000, Math.max(1000, seconds * 1000));
+	}
+	const parsedDateMs = Date.parse(trimmed);
+	if (Number.isFinite(parsedDateMs)) {
+		const delta = parsedDateMs - now;
+		return Math.min(60 * 60_000, Math.max(1000, delta));
+	}
+	return null;
+}
+
 function httpsGet(url: string, headers: Record<string, string>): Promise<string> {
 	return new Promise((resolve, reject) => {
 		const req = https.get(url, { headers }, (res) => {
@@ -75,6 +112,15 @@ function httpsGet(url: string, headers: Record<string, string>): Promise<string>
 			res.on('end', () => {
 				if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
 					resolve(body);
+				} else if (res.statusCode === 429) {
+					const retryAfterMs = parseRetryAfterMs(res.headers['retry-after']);
+					reject(
+						new ProviderRateLimitError(
+							explainClaudeError(`HTTP 429: ${body}`),
+							retryAfterMs,
+							'claude',
+						),
+					);
 				} else {
 					reject(new Error(`HTTP ${res.statusCode}: ${body}`));
 				}
@@ -138,6 +184,9 @@ export class ClaudeProvider implements UsageProvider {
 				'anthropic-beta': BETA_HEADER,
 			});
 		} catch (err) {
+			if (err instanceof ProviderRateLimitError) {
+				throw err;
+			}
 			throw new Error(explainClaudeError(err));
 		}
 
@@ -192,6 +241,8 @@ export class ClaudeProvider implements UsageProvider {
 			sections: sections.length > 0 ? sections : undefined,
 			plan,
 			quotaStatus: 'verified',
+			source: 'Claude OAuth Usage API',
+			availability: 'available',
 			fetchedAt: new Date(),
 		};
 	}

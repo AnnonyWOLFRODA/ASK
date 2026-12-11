@@ -200,34 +200,83 @@ data class ParsedPairingUri(
     val fingerprint: String?,
 )
 
+sealed class PairingParseResult {
+    data class Success(val data: ParsedPairingUri) : PairingParseResult()
+    data class Error(val reason: String) : PairingParseResult()
+}
+
 object PairingUriParser {
-    fun parse(raw: String): ParsedPairingUri? {
-        val trimmed = raw.trim()
-        if (!trimmed.startsWith("ask://pair?")) return null
-        val query = trimmed.substringAfter("ask://pair?", "")
-        if (query.isBlank()) return null
+    private val VALID_SCOPES = setOf("read", "supervise", "approve", "admin")
+
+    fun parseDetailed(raw: String): PairingParseResult {
+        val cleaned = raw.trim().replace(Regex("[\\r\\n]+"), "")
+        if (cleaned.isEmpty()) {
+            return PairingParseResult.Error("Pairing URI is empty")
+        }
+        if (!cleaned.startsWith("ask://pair?")) {
+            return PairingParseResult.Error("URI must start with ask://pair?")
+        }
+        val query = cleaned.substringAfter("ask://pair?", "")
+        if (query.isBlank()) {
+            return PairingParseResult.Error("Missing query parameters in pairing URI")
+        }
         val params = mutableMapOf<String, String>()
         for (pair in query.split("&")) {
             val idx = pair.indexOf('=')
             if (idx <= 0) continue
-            val k = URLDecoder.decode(pair.substring(0, idx), "UTF-8")
-            val v = URLDecoder.decode(pair.substring(idx + 1), "UTF-8")
-            params[k] = v
+            try {
+                val k = URLDecoder.decode(pair.substring(0, idx), "UTF-8")
+                val v = URLDecoder.decode(pair.substring(idx + 1), "UTF-8")
+                params[k] = v
+            } catch (_: Exception) {
+                return PairingParseResult.Error("Malformed URL-encoding in pairing URI")
+            }
         }
-        val url = params["url"]?.trim()?.trimEnd('/') ?: return null
-        val token = params["token"]?.trim() ?: return null
-        if (url.isBlank() || token.isBlank()) return null
-        val scopes = (params["scopes"] ?: "read,supervise")
+        val url = params["url"]?.trim()?.trimEnd('/') ?: ""
+        if (url.isBlank()) {
+            return PairingParseResult.Error("Missing required 'url' parameter")
+        }
+        val validUrl = try {
+            val uri = java.net.URI(url)
+            (uri.scheme == "http" || uri.scheme == "https") && !uri.host.isNullOrBlank()
+        } catch (_: Exception) {
+            false
+        }
+        if (!validUrl) {
+            return PairingParseResult.Error("Invalid daemon URL (expected http:// or https:// with host)")
+        }
+        val token = params["token"]?.trim() ?: ""
+        if (token.isBlank()) {
+            return PairingParseResult.Error("Missing required 'token' parameter")
+        }
+        if (token.any { it.isWhitespace() }) {
+            return PairingParseResult.Error("Token contains invalid whitespace characters")
+        }
+        val rawScopes = (params["scopes"] ?: "read,supervise")
             .split(",")
-            .map { it.trim() }
+            .map { it.trim().lowercase() }
             .filter { it.isNotEmpty() }
-        return ParsedPairingUri(
-            url = url,
-            token = token,
-            scopes = scopes,
-            label = params["label"],
-            fingerprint = params["fp"],
+        val unknownScopes = rawScopes.filter { it !in VALID_SCOPES }
+        if (unknownScopes.isNotEmpty()) {
+            return PairingParseResult.Error("Unknown scope(s): ${unknownScopes.joinToString(", ")}")
+        }
+        val scopes = if (rawScopes.isEmpty()) listOf("read", "supervise") else rawScopes.distinct()
+        return PairingParseResult.Success(
+            ParsedPairingUri(
+                url = url,
+                token = token,
+                scopes = scopes,
+                label = params["label"]?.trim()?.ifBlank { null },
+                fingerprint = params["fp"]?.trim()?.ifBlank { null },
+            ),
         )
+    }
+
+    fun parse(raw: String): ParsedPairingUri? {
+        return when (val res = parseDetailed(raw)) {
+            is PairingParseResult.Success -> res.data
+            is PairingParseResult.Error -> null
+        }
     }
 }
 
@@ -286,7 +335,7 @@ object StatusParser {
         val notifications = parseNotifications(root.optJSONArray("notifications"))
 
         return DaemonStatusModel(
-            version = root.optString("version", "5.1.0"),
+            version = root.optString("version", "5.1.1"),
             timestamp = root.optString("timestamp", ""),
             generatedAtMs = root.optLong("generatedAt", System.currentTimeMillis()),
             dataAgeMs = root.optLong("dataAgeMs", 0L),

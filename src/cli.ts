@@ -1,7 +1,14 @@
 #!/usr/bin/env node
+import { randomBytes } from 'crypto';
 import * as fs from 'fs';
 import * as readline from 'readline';
-import { loadCoreConfig, migrateLegacyHomeDir } from './core/config';
+import {
+	coreConfigPath,
+	isLoopbackHostAddress,
+	loadCoreConfig,
+	migrateLegacyHomeDir,
+	saveCoreConfig,
+} from './core/config';
 import { CocrutvCore, CocrutvDaemonServer } from './core/daemon';
 import {
 	applyIntegration,
@@ -66,6 +73,8 @@ const BOOLEAN_FLAGS = new Set([
 	'wait',
 	'check',
 	'persist',
+	'clear',
+	'no-print',
 ]);
 
 function parseFlags(args: string[]): { positional: string[]; flags: Record<string, string | boolean> } {
@@ -206,7 +215,7 @@ Usage:
   ask compress <file> [--kind error_log|git_diff]
   ask integrate [--scope workspace|global] [--dry-run | --apply --yes | --rollback [id]]
   ask doctor [--json]                         Run full workstation, provider & installation diagnostics
-  ask daemon [start [--background] | stop | status] [--port 4848] [--host 127.0.0.1]
+  ask daemon [start [--background] | stop | status | rotate-token [--clear]] [--port 4848] [--bind-hosts 127.0.0.1,10.8.0.1]
   ask mcp                                     Start ASK MCP Server over stdio
   ask watch                                   Live terminal status monitor
 
@@ -859,6 +868,54 @@ export async function runCli(argv: string[], opts: { stdinText?: string } = {}):
 				return res.stopped ? 0 : 1;
 			}
 
+			if (sub === 'rotate-token') {
+				const clearToken = Boolean(flags.clear);
+				const newToken = clearToken ? '' : randomBytes(32).toString('hex');
+				const configPath = coreConfigPath();
+				saveCoreConfig({ daemonToken: newToken }, configPath);
+				const st = await getDaemonProcessStatus(host, port);
+				const activeMissions = st.activeMissions ?? 0;
+				const scopedActiveCount = core.tokens.listTokens(false).length;
+				const nextStep = st.healthy
+					? activeMissions > 0
+						? `Daemon is currently running with ${activeMissions} active mission(s). Wait for missions to finish or pause them, then restart cleanly (SQLite state & missions are preserved).`
+						: 'Restart the daemon cleanly so the updated primary token takes effect: ask daemon stop && ask daemon start --background'
+					: 'Start the daemon to apply the updated primary token: ask daemon start --background';
+				if (asJson) {
+					console.log(
+						JSON.stringify(
+							{
+								rotated: true,
+								cleared: clearToken,
+								configPath,
+								...(clearToken || flags['no-print'] ? {} : { primaryToken: newToken }),
+								sqlitePreserved: true,
+								scopedTokensPreserved: scopedActiveCount,
+								daemonRunning: st.healthy,
+								activeMissions,
+								nextStep,
+							},
+							null,
+							2,
+						),
+					);
+				} else {
+					console.log(
+						clearToken
+							? `Cleared static primary daemonToken in ${configPath} (0600).`
+							: `Rotated static primary daemonToken in ${configPath} (0600).`,
+					);
+					if (!clearToken && !flags['no-print']) {
+						console.log(`New primary token (shown ONCE — never written to daemon.log): ${newToken}`);
+					}
+					console.log(
+						`Preserved SQLite state, missions, and ${scopedActiveCount} active scoped API token(s) (revoke individually with 'ask token revoke <id>').`,
+					);
+					console.log(`Next step: ${nextStep}`);
+				}
+				return 0;
+			}
+
 			if (sub === 'start' && flags.background) {
 				const st = await startBackgroundDaemon({ host, bindHosts, port });
 				console.log(
@@ -874,16 +931,24 @@ export async function runCli(argv: string[], opts: { stdinText?: string } = {}):
 			const daemon = new CocrutvDaemonServer(core, { host, bindHosts, port, token: cfg.daemonToken });
 			await daemon.start();
 			console.log(`ASK Control Plane Daemon listening on ${daemon.getListeningUrls().join(', ')}`);
-			const effectiveToken = daemon.getAuthToken();
-			if (effectiveToken && !cfg.daemonToken) {
-				console.log(`Generated Bearer token for non-loopback listener: ${effectiveToken}`);
+			const hasNonLoopbackListener = daemon.getListeningUrls().some((u) => {
+				try {
+					return !isLoopbackHostAddress(new URL(u).hostname);
+				} catch {
+					return false;
+				}
+			});
+			if (hasNonLoopbackListener && !cfg.daemonToken) {
+				console.log(
+					'Non-loopback listener active: remote clients require a scoped API token (`ask pair qr` / `ask token create`) or configured `daemonToken` (never logged in plaintext).',
+				);
 			}
 			// Run initial provider/agent refresh asynchronously AFTER the HTTP health listener is bound
 			// so background startup becomes healthy immediately (< 200ms).
 			void core.refresh().catch(() => {});
 			const pollTimer = setInterval(() => {
 				void core.refresh();
-			}, 60000);
+			}, 120000);
 			await new Promise<void>((resolve) => {
 				const stop = async () => {
 					clearInterval(pollTimer);

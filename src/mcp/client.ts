@@ -83,7 +83,7 @@ export class McpClient {
 		await this.request('initialize', {
 			protocolVersion: '2024-11-05',
 			capabilities: {},
-			clientInfo: { name: 'ask-mcp-client', version: '5.1.0' },
+			clientInfo: { name: 'ask-mcp-client', version: '5.1.1' },
 		});
 		await this.notify('notifications/initialized', {});
 		this.initialized = true;

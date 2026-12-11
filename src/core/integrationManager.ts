@@ -872,9 +872,14 @@ export async function startBackgroundDaemon(options: {
 		return existing;
 	}
 
-	fs.mkdirSync(homeDir, { recursive: true });
+	fs.mkdirSync(homeDir, { recursive: true, mode: 0o700 });
 	const logPath = path.join(homeDir, 'daemon.log');
-	const outFd = fs.openSync(logPath, 'a');
+	const outFd = fs.openSync(logPath, 'a', 0o600);
+	try {
+		fs.chmodSync(logPath, 0o600);
+	} catch {
+		/* best effort on non-POSIX filesystems */
+	}
 	const { cliScriptPath } = resolveDistScripts(options.cliScriptPath);
 
 	// Inside VS Code Extension Host, process.execPath is Electron (Code.exe), not node.
@@ -928,7 +933,8 @@ export async function startBackgroundDaemon(options: {
 	fs.writeFileSync(getDaemonMetadataPath(homeDir), JSON.stringify(info, null, 2), 'utf-8');
 
 	for (let i = 0; i < 20; i++) {
-		if (await probeDaemonHealth(options.host, options.port, 500)) {
+		const probe = await probeDaemonHealthInfo(options.host, options.port, 500);
+		if (probe.healthy) {
 			return {
 				running: true,
 				healthy: true,
@@ -938,6 +944,9 @@ export async function startBackgroundDaemon(options: {
 				startedAt: info.startedAt,
 				logPath,
 				url: `http://${options.host === '0.0.0.0' ? '127.0.0.1' : options.host}:${options.port}`,
+				listeningUrls: probe.listeningUrls,
+				activeMissions: probe.activeMissions,
+				version: probe.version,
 			};
 		}
 		await new Promise((r) => setTimeout(r, 200));
