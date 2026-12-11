@@ -1095,12 +1095,48 @@ export function activate(context: vscode.ExtensionContext) {
 	let windowFocused = true;
 	let lastRefreshedAt = 0;
 
-	async function refresh(): Promise<void> {
+	async function refresh(manual = false): Promise<void> {
 		await secretsReady;
-		const [anyError] = await Promise.all([
-			core.refresh({ scanAgents: true, syncKanban: true }),
-			refreshEngines(),
-		]);
+		await daemonReady;
+		let syncedFromDaemon = false;
+		let anyError = false;
+
+		// Mutualize quota collection through the detached daemon when connected so VS Code and the daemon
+		// never issue duplicate parallel requests to upstream quota APIs (prevents HTTP 429 storms).
+		if (daemonDetached && daemonUrl) {
+			const remote = await callDetachedDaemon(
+				manual ? 'POST' : 'GET',
+				manual ? '/api/v1/refresh' : '/api/v1/status',
+			);
+			const remoteStatus =
+				remote && remote.ok
+					? ((manual ? remote.data.status : remote.data) as Record<string, unknown> | undefined)
+					: undefined;
+			const remoteProviders = Array.isArray(remoteStatus?.providers)
+				? (remoteStatus.providers as Array<{
+						id: ProviderId;
+						snapshot: ProviderSnapshot | null;
+						error: string | null;
+					}>)
+				: null;
+			if (remoteProviders) {
+				for (const entry of remoteProviders) {
+					core.registry.restoreSnapshot(entry.id, reviveSnapshot(entry.snapshot), entry.error);
+				}
+				anyError = Boolean(manual ? remote?.data.anyError : remoteProviders.some((p) => Boolean(p.error)));
+				syncedFromDaemon = true;
+			}
+		}
+
+		if (syncedFromDaemon) {
+			await refreshEngines();
+		} else {
+			const [localError] = await Promise.all([
+				core.refresh({ scanAgents: true, syncKanban: true }),
+				refreshEngines(),
+			]);
+			anyError = localError;
+		}
 		errorCount = anyError ? errorCount + 1 : 0;
 		lastRefreshedAt = Date.now();
 		await context.globalState.update(SNAPSHOT_CACHE_KEY, {
@@ -1133,7 +1169,7 @@ export function activate(context: vscode.ExtensionContext) {
 		}, delay);
 	}
 
-	void ensureDaemonStarted();
+	const daemonReady = ensureDaemonStarted().catch(() => {});
 
 	// Warm start from cache so the bar has a number before the first poll lands.
 	const cached =

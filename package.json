@@ -2,7 +2,7 @@
   "name": "ask-agent-supervision-kernel",
   "displayName": "ASK — Agent Supervision Kernel",
   "description": "ASK (Agent Supervision Kernel): multi-provider agent orchestration (DAG missions, worktree isolation, qualification loops, hierarchical authorizations & notification profiles), AgentKit-compatible profiles & peer bus, verified quota tracking (Claude, Codex, Antigravity, Copilot, OpenCode, Direct APIs), atomic anti-collision locks, MCP server, Kanban sync & Android remote control",
-  "version": "5.1.0",
+  "version": "5.1.1",
   "bin": {
     "ask": "./dist/cli.js",
     "ask-mcp": "./dist/mcp-server.js"

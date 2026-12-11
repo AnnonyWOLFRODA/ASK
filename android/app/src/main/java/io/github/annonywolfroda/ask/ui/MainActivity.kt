@@ -28,9 +28,11 @@ import androidx.core.view.WindowInsetsCompat
 import io.github.annonywolfroda.ask.R
 import io.github.annonywolfroda.ask.data.AgentSessionModel
 import io.github.annonywolfroda.ask.data.AskApiClient
+import io.github.annonywolfroda.ask.data.AskErrorClassifier
 import io.github.annonywolfroda.ask.data.ConfigPrefs
 import io.github.annonywolfroda.ask.data.DaemonStatusModel
 import io.github.annonywolfroda.ask.data.MissionModel
+import io.github.annonywolfroda.ask.data.PairingParseResult
 import io.github.annonywolfroda.ask.data.PairingUriParser
 import io.github.annonywolfroda.ask.data.StatusParser
 import io.github.annonywolfroda.ask.data.WidgetFormatter
@@ -58,16 +60,21 @@ class MainActivity : AppCompatActivity() {
 
     private var currentStatus: DaemonStatusModel? = null
     private var currentIsCached: Boolean = true
+    private var pairingStatusBanner: String? = null
     private var searchQuery: String = ""
     private var historyPage: Int = 0
     private val expandedMissionIds = mutableSetOf<String>()
 
     private val statusReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
+            val sseErr = prefs.lastSseError
+            if (!sseErr.isNullOrBlank()) {
+                txtConnectionStatus.text = sseErr
+            }
             prefs.cachedStatusJson?.let { cached ->
                 try {
                     currentStatus = StatusParser.parseDaemonStatus(cached)
-                    currentIsCached = false
+                    currentIsCached = !sseErr.isNullOrBlank()
                     renderCurrentTab()
                 } catch (_: Exception) {
                 }
@@ -147,23 +154,46 @@ class MainActivity : AppCompatActivity() {
             }
         }
         renderCurrentTab()
-        syncNow()
+        if (pairingStatusBanner != null) {
+            txtConnectionStatus.text = pairingStatusBanner
+            pairingStatusBanner = null
+        } else {
+            syncNow()
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        handleIncomingIntent(intent)
-        syncNow()
+        val ok = handleIncomingIntent(intent)
+        if (ok) {
+            syncNow()
+        } else if (pairingStatusBanner != null) {
+            txtConnectionStatus.text = pairingStatusBanner
+            pairingStatusBanner = null
+        }
     }
 
-    private fun handleIncomingIntent(intent: Intent?) {
+    private fun applyPairingUri(raw: String): PairingParseResult {
+        val result = PairingUriParser.parseDetailed(raw)
+        if (result is PairingParseResult.Success) {
+            prefs.daemonUrl = result.data.url
+            prefs.daemonToken = result.data.token
+            prefs.pairedScopes = result.data.scopes
+            prefs.pairedLabel = result.data.label ?: ""
+            prefs.lastSseError = null
+        }
+        return result
+    }
+
+    private fun handleIncomingIntent(intent: Intent?): Boolean {
         val dataUri = intent?.dataString
-        if (!dataUri.isNullOrBlank() && dataUri.startsWith("ask://pair?")) {
-            val parsed = PairingUriParser.parse(dataUri)
-            if (parsed != null) {
-                prefs.daemonUrl = parsed.url
-                prefs.daemonToken = parsed.token
-                return
+        if (!dataUri.isNullOrBlank() && dataUri.trim().startsWith("ask://")) {
+            return when (val res = applyPairingUri(dataUri)) {
+                is PairingParseResult.Success -> true
+                is PairingParseResult.Error -> {
+                    pairingStatusBanner = "Invalid pairing URI: ${res.reason}"
+                    false
+                }
             }
         }
         intent?.getStringExtra(SupervisionService.EXTRA_DAEMON_URL)?.takeIf { it.isNotBlank() }?.let {
@@ -172,6 +202,7 @@ class MainActivity : AppCompatActivity() {
         intent?.getStringExtra(SupervisionService.EXTRA_DAEMON_TOKEN)?.let {
             prefs.daemonToken = it
         }
+        return true
     }
 
     private fun selectTab(tab: String) {
@@ -212,7 +243,7 @@ class MainActivity : AppCompatActivity() {
                     val age = if (prefs.lastSyncEpochMs > 0) {
                         " · last ok ${WidgetFormatter.formatFreshness(System.currentTimeMillis() - prefs.lastSyncEpochMs)}"
                     } else ""
-                    txtConnectionStatus.text = "Offline / unreachable: ${err.message}$age"
+                    txtConnectionStatus.text = "${AskErrorClassifier.formatForUser(err)}$age"
                 }
             }
         }
@@ -232,7 +263,7 @@ class MainActivity : AppCompatActivity() {
                 }
             } catch (err: Exception) {
                 runOnUiThread {
-                    txtConnectionStatus.text = "Action failed: ${err.message}"
+                    txtConnectionStatus.text = "Action failed: ${AskErrorClassifier.formatForUser(err)}"
                 }
             }
         }
@@ -746,6 +777,15 @@ class MainActivity : AppCompatActivity() {
             card.addView(tokenInput)
             card.addView(pairInput)
 
+            if (prefs.pairedLabel.isNotBlank() || prefs.pairedScopes.isNotEmpty()) {
+                val scopeSummary = if (prefs.pairedScopes.isNotEmpty()) prefs.pairedScopes.joinToString(", ") else "default"
+                val labelTxt = prefs.pairedLabel.ifBlank { "Paired client" }
+                card.addView(makeLabel("Paired: $labelTxt · scopes=[$scopeSummary]", "#38BDF8", 11f))
+            }
+            if (!prefs.lastSseError.isNullOrBlank()) {
+                card.addView(makeLabel("Last SSE status: ${prefs.lastSseError}", "#F59E0B", 11f))
+            }
+
             val btnRow = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 setPadding(0, 10, 0, 0)
@@ -754,18 +794,36 @@ class MainActivity : AppCompatActivity() {
                 text = "Save & Sync"
                 setOnClickListener {
                     val pairRaw = pairInput.text.toString().trim()
-                    if (pairRaw.startsWith("ask://pair?")) {
-                        val parsed = PairingUriParser.parse(pairRaw)
-                        if (parsed != null) {
-                            prefs.daemonUrl = parsed.url
-                            prefs.daemonToken = parsed.token
-                            urlInput.setText(parsed.url)
-                            tokenInput.setText(parsed.token)
-                            pairInput.setText("")
+                    if (pairRaw.isNotEmpty()) {
+                        when (val parsed = applyPairingUri(pairRaw)) {
+                            is PairingParseResult.Success -> {
+                                urlInput.setText(parsed.data.url)
+                                tokenInput.setText(parsed.data.token)
+                                pairInput.setText("")
+                            }
+                            is PairingParseResult.Error -> {
+                                txtConnectionStatus.text = "Invalid pairing URI: ${parsed.reason}"
+                                return@setOnClickListener
+                            }
                         }
                     } else {
                         prefs.daemonUrl = urlInput.text.toString()
                         prefs.daemonToken = tokenInput.text.toString()
+                        prefs.lastSseError = null
+                    }
+                    // Notify background SSE service if running so it reconnects immediately with the updated URL/token
+                    try {
+                        val reloadIntent = Intent(this@MainActivity, SupervisionService::class.java)
+                            .setAction(SupervisionService.ACTION_RELOAD_CONFIG)
+                            .putExtra(SupervisionService.EXTRA_DAEMON_URL, prefs.daemonUrl)
+                            .putExtra(SupervisionService.EXTRA_DAEMON_TOKEN, prefs.daemonToken)
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            startForegroundService(reloadIntent)
+                        } else {
+                            startService(reloadIntent)
+                        }
+                    } catch (_: Exception) {
+                        /* non-fatal if service not permitted in current state */
                     }
                     syncNow()
                 }

@@ -11,8 +11,8 @@ android {
         applicationId = "io.github.annonywolfroda.ask"
         minSdk = 26
         targetSdk = 36
-        versionCode = 3
-        versionName = "5.1.0"
+        versionCode = 4
+        versionName = "5.1.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

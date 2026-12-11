@@ -14,6 +14,7 @@ import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import io.github.annonywolfroda.ask.data.AskApiClient
+import io.github.annonywolfroda.ask.data.AskErrorClassifier
 import io.github.annonywolfroda.ask.data.ConfigPrefs
 import io.github.annonywolfroda.ask.ui.MainActivity
 import io.github.annonywolfroda.ask.widget.AgentWidgetProvider
@@ -35,10 +36,13 @@ class SupervisionService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val prefs = ConfigPrefs(this)
+        var configChanged = false
         intent?.getStringExtra(EXTRA_DAEMON_URL)?.takeIf { it.isNotBlank() }?.let {
+            if (prefs.daemonUrl != it.trim().trimEnd('/')) configChanged = true
             prefs.daemonUrl = it
         }
         intent?.getStringExtra(EXTRA_DAEMON_TOKEN)?.let {
+            if (prefs.daemonToken != it.trim()) configChanged = true
             prefs.daemonToken = it
         }
 
@@ -68,6 +72,9 @@ class SupervisionService : Service() {
 
             registerNetworkRecoveryCallback()
             workerThread = Thread { runLoop() }.apply { start() }
+        } else if (configChanged || intent?.action == ACTION_RELOAD_CONFIG) {
+            // Wake active SSE loop immediately so updated pairing URL/token takes effect without delay
+            workerThread?.interrupt()
         }
         return START_STICKY
     }
@@ -99,6 +106,7 @@ class SupervisionService : Service() {
         while (running.get()) {
             try {
                 client.fetchStatus()
+                prefs.lastSseError = null
                 backoffMs = 2000L
                 QuotaWidgetProvider.refreshAll(this)
                 AgentWidgetProvider.refreshAll(this)
@@ -106,6 +114,7 @@ class SupervisionService : Service() {
 
                 client.streamSseEvents(
                     onEvent = { event, data ->
+                        prefs.lastSseError = null
                         if (event == "status_updated") {
                             prefs.cachedStatusJson = data
                             prefs.lastSyncEpochMs = System.currentTimeMillis()
@@ -132,11 +141,13 @@ class SupervisionService : Service() {
                     },
                     isRunning = { running.get() },
                 )
-            } catch (_: Exception) {
+            } catch (err: Exception) {
+                prefs.lastSseError = AskErrorClassifier.formatForUser(err)
+                broadcastLocalUpdate()
                 try {
                     Thread.sleep(backoffMs)
                 } catch (_: InterruptedException) {
-                    // Network callback woke us up for fast reconnect — reset backoff
+                    // Network callback or pairing update woke us up for fast reconnect — reset backoff
                     if (!running.get()) break
                     backoffMs = 2000L
                     continue
@@ -249,6 +260,7 @@ class SupervisionService : Service() {
 
     companion object {
         const val ACTION_LOCAL_STATUS_UPDATED = "io.github.annonywolfroda.ask.LOCAL_STATUS_UPDATED"
+        const val ACTION_RELOAD_CONFIG = "io.github.annonywolfroda.ask.RELOAD_CONFIG"
         const val EXTRA_DAEMON_URL = "daemon_url"
         const val EXTRA_DAEMON_TOKEN = "daemon_token"
         const val CHANNEL_SERVICE = "ask_service"

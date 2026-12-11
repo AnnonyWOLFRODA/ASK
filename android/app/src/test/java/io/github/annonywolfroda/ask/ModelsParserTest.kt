@@ -1,5 +1,11 @@
 package io.github.annonywolfroda.ask
 
+import io.github.annonywolfroda.ask.data.AskApiClient
+import io.github.annonywolfroda.ask.data.AskApiErrorCategory
+import io.github.annonywolfroda.ask.data.AskApiException
+import io.github.annonywolfroda.ask.data.AskConnectionConfig
+import io.github.annonywolfroda.ask.data.AskErrorClassifier
+import io.github.annonywolfroda.ask.data.PairingParseResult
 import io.github.annonywolfroda.ask.data.PairingUriParser
 import io.github.annonywolfroda.ask.data.StatusParser
 import io.github.annonywolfroda.ask.data.WidgetFormatter
@@ -8,7 +14,19 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
+import java.io.BufferedReader
+import java.io.EOFException
+import java.io.InputStreamReader
+import java.net.ConnectException
+import java.net.InetAddress
+import java.net.ProtocolException
+import java.net.ServerSocket
+import java.net.SocketTimeoutException
+import java.net.URLEncoder
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 class ModelsParserTest {
     @Test
@@ -253,7 +271,7 @@ class ModelsParserTest {
     }
 
     @Test
-    fun parsesAskPairingUri() {
+    fun parsesAskPairingUriAndRejectsInvalidUris() {
         val uri = "ask://pair?url=http%3A%2F%2F10.8.0.1%3A4848&token=ask_a1b2c3d4_secret123&scopes=read%2Csupervise&label=Pixel&fp=deadbeef"
         val parsed = PairingUriParser.parse(uri)
         assertNotNull(parsed)
@@ -261,6 +279,172 @@ class ModelsParserTest {
         assertEquals("ask_a1b2c3d4_secret123", parsed.token)
         assertEquals(listOf("read", "supervise"), parsed.scopes)
         assertEquals("Pixel", parsed.label)
+
+        // Handles terminal line-wrap newlines cleanly
+        val wrapped = "ask://pair?url=http%3A%2F%2F10.8.0.1%3A4848\n&token=ask_a1b2c3d4_secret123&scopes=read,approve"
+        val wrappedRes = PairingUriParser.parseDetailed(wrapped)
+        assertTrue(wrappedRes is PairingParseResult.Success)
+        assertEquals(listOf("read", "approve"), (wrappedRes as PairingParseResult.Success).data.scopes)
+
+        // Rejects invalid scheme, missing token, bad URL scheme, and unknown scope
         assertNull(PairingUriParser.parse("https://example.com"))
+        assertTrue(PairingUriParser.parseDetailed("ask://pair?url=http%3A%2F%2F10.8.0.1%3A4848") is PairingParseResult.Error)
+        assertTrue(PairingUriParser.parseDetailed("ask://pair?url=ftp%3A%2F%2F10.8.0.1&token=ask_12345678_abcd") is PairingParseResult.Error)
+        assertTrue(PairingUriParser.parseDetailed("ask://pair?url=http%3A%2F%2F10.8.0.1%3A4848&token=ask_12345678_abcd&scopes=root") is PairingParseResult.Error)
+    }
+
+    @Test
+    fun classifiesAllErrorCategoriesAndNeverLeaksTokens() {
+        val fakeToken = "ask_deadbeef_0123456789abcdef0123456789abcdef"
+
+        val unreach = AskErrorClassifier.classifyException(ConnectException("Failed to connect with Bearer $fakeToken"))
+        assertEquals(AskApiErrorCategory.UNREACHABLE, unreach.category)
+        assertFalse(unreach.userMessage.contains(fakeToken))
+
+        val timeout = AskErrorClassifier.classifyException(SocketTimeoutException("timeout"))
+        assertEquals(AskApiErrorCategory.TIMEOUT, timeout.category)
+
+        val eofRest = AskErrorClassifier.classifyException(ProtocolException("unexpected end of stream"))
+        assertEquals(AskApiErrorCategory.STREAM_INTERRUPTED, eofRest.category)
+        assertFalse(eofRest.userMessage.contains("unexpected end of stream"))
+
+        val eofSse = AskErrorClassifier.classifyException(EOFException("unexpected end of stream"), isSse = true)
+        assertEquals(AskApiErrorCategory.SSE_ERROR, eofSse.category)
+
+        val unauth = AskErrorClassifier.classifyHttpError(401, """{"error":"Missing or invalid authorization token"}""")
+        assertEquals(AskApiErrorCategory.HTTP_401_UNAUTHORIZED, unauth.category)
+
+        val revoked = AskErrorClassifier.classifyHttpError(401, """{"error":"API token has been revoked"}""")
+        assertEquals(AskApiErrorCategory.TOKEN_EXPIRED_OR_REVOKED, revoked.category)
+
+        val hostReject = AskErrorClassifier.classifyHttpError(403, """{"error":"Forbidden origin or Host header"}""")
+        assertEquals(AskApiErrorCategory.HTTP_403_HOST_OR_ORIGIN, hostReject.category)
+
+        val scopeReject = AskErrorClassifier.classifyHttpError(403, """{"error":"Insufficient token scope: requires 'admin'"}""")
+        assertEquals(AskApiErrorCategory.HTTP_403_INSUFFICIENT_SCOPE, scopeReject.category)
+
+        // Ensure redactor scrubs ask_* and Bearer tokens from arbitrary error strings
+        val leaked = AskErrorClassifier.classifyHttpError(401, """{"error":"Invalid Bearer $fakeToken"}""")
+        assertFalse(leaked.userMessage.contains(fakeToken))
+        assertFalse(leaked.userMessage.contains("ask_deadbeef"))
+    }
+
+    @Test
+    fun pairingUriConfiguresRealRestAndSseRequestsAndClassifiesServerRejections() {
+        val expectedToken = "ask_cafe1234_99887766554433221100aabbccddeeff"
+        val observedStatusAuth = AtomicReference<String?>()
+        val observedSseAuth = AtomicReference<String?>()
+        val serverMode = AtomicReference("ok")
+        val keepServing = AtomicBoolean(true)
+
+        val serverSocket = ServerSocket(0, 10, InetAddress.getByName("127.0.0.1"))
+        val port = serverSocket.localPort
+        val serverThread = Thread {
+            while (keepServing.get()) {
+                val sock = try {
+                    serverSocket.accept()
+                } catch (_: Exception) {
+                    break
+                }
+                try {
+                    sock.use { s ->
+                        val reader = BufferedReader(InputStreamReader(s.getInputStream(), Charsets.UTF_8))
+                        val requestLine = reader.readLine() ?: return@use
+                        var authHeader: String? = null
+                        while (true) {
+                            val line = reader.readLine() ?: break
+                            if (line.isEmpty()) break
+                            if (line.lowercase().startsWith("authorization:")) {
+                                authHeader = line.substringAfter(":").trim()
+                            }
+                        }
+                        val path = requestLine.split(" ").getOrNull(1) ?: "/"
+                        val out = s.getOutputStream()
+                        if (path.startsWith("/api/v1/events")) {
+                            observedSseAuth.set(authHeader)
+                            val sseBody = "event: connected\ndata: {\"ok\":true}\n\nevent: status_updated\ndata: {\"version\":\"5.1.1\"}\n\n"
+                            val resp = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n$sseBody"
+                            out.write(resp.toByteArray(Charsets.UTF_8))
+                            out.flush()
+                        } else {
+                            observedStatusAuth.set(authHeader)
+                            val (statusLine, body) = when (serverMode.get()) {
+                                "host403" -> "403 Forbidden" to """{"error":"Forbidden origin or Host header"}"""
+                                "revoked401" -> "401 Unauthorized" to """{"error":"API token has been revoked"}"""
+                                else -> "200 OK" to """{"version":"5.1.1","timestamp":"2026-12-11T17:00:00Z","listeningUrls":["http://127.0.0.1:$port"],"authScopes":["read","supervise"],"providers":[],"agents":[],"missions":[],"approvals":[],"mandates":[],"locks":[],"kanban":{"tasks":[]},"notifications":[]}"""
+                            }
+                            val bodyBytes = body.toByteArray(Charsets.UTF_8)
+                            val head = "HTTP/1.1 $statusLine\r\nContent-Type: application/json\r\nContent-Length: ${bodyBytes.size}\r\nConnection: close\r\n\r\n"
+                            out.write(head.toByteArray(Charsets.UTF_8))
+                            out.write(bodyBytes)
+                            out.flush()
+                        }
+                    }
+                } catch (_: Exception) {
+                }
+            }
+        }
+        serverThread.isDaemon = true
+        serverThread.start()
+
+        try {
+            val baseUrl = "http://127.0.0.1:$port"
+            val encodedUrl = URLEncoder.encode(baseUrl, "UTF-8")
+            val pairingUri = "ask://pair?url=$encodedUrl&token=$expectedToken&scopes=read%2Csupervise&label=TestPhone"
+            val parsed = (PairingUriParser.parseDetailed(pairingUri) as PairingParseResult.Success).data
+
+            val cfg = object : AskConnectionConfig {
+                override var daemonUrl: String = parsed.url
+                override var daemonToken: String = parsed.token
+                override var cachedStatusJson: String? = null
+                override var lastSyncEpochMs: Long = 0L
+            }
+            val client = AskApiClient(cfg)
+
+            // 1. REST status succeeds with paired Bearer token
+            val status = client.fetchStatus()
+            assertEquals("5.1.1", status.version)
+            assertEquals("Bearer $expectedToken", observedStatusAuth.get())
+
+            // 2. SSE stream uses the exact paired URL & Bearer token and delivers events
+            val receivedEvents = mutableListOf<Pair<String, String>>()
+            val running = AtomicBoolean(true)
+            client.streamSseEvents(
+                onEvent = { ev, data ->
+                    receivedEvents.add(ev to data)
+                    if (receivedEvents.size >= 2) running.set(false)
+                },
+                isRunning = { running.get() },
+            )
+            assertEquals("Bearer $expectedToken", observedSseAuth.get())
+            assertEquals("connected", receivedEvents[0].first)
+            assertEquals("status_updated", receivedEvents[1].first)
+
+            // 3. HTTP 403 Host/Origin is classified distinctly
+            serverMode.set("host403")
+            try {
+                client.fetchStatus()
+                fail("Expected HTTP 403 Host/Origin error")
+            } catch (ex: AskApiException) {
+                assertEquals(AskApiErrorCategory.HTTP_403_HOST_OR_ORIGIN, ex.category)
+                assertFalse(ex.userMessage.contains(expectedToken))
+            }
+
+            // 4. HTTP 401 revoked token is classified distinctly
+            serverMode.set("revoked401")
+            try {
+                client.fetchStatus()
+                fail("Expected HTTP 401 revoked token error")
+            } catch (ex: AskApiException) {
+                assertEquals(AskApiErrorCategory.TOKEN_EXPIRED_OR_REVOKED, ex.category)
+                assertFalse(ex.userMessage.contains(expectedToken))
+            }
+        } finally {
+            keepServing.set(false)
+            try {
+                serverSocket.close()
+            } catch (_: Exception) {
+            }
+        }
     }
 }

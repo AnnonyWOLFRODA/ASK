@@ -76,9 +76,32 @@ export interface ProviderSnapshot {
 	availabilityDetail?: string;
 	/** Age in milliseconds when rendered by the control plane. */
 	freshnessMs?: number;
+	/** True when the telemetry API returned HTTP 429 and ASK is serving the last known snapshot during backoff (NOT execution quota exhaustion). */
+	telemetryRateLimited?: boolean;
+	/** Epoch ms when the next live telemetry poll is permitted after an HTTP 429 backoff. */
+	rateLimitedUntil?: number | null;
 	requests?: number;
 	tokens?: number;
 	fetchedAt: Date;
+}
+
+/**
+ * Signals that an upstream usage/telemetry endpoint returned HTTP 429.
+ * Telemetry rate limiting MUST trigger exponential/Retry-After backoff while keeping
+ * the last known measurement and MUST NEVER be treated as execution quota exhaustion.
+ */
+export class ProviderRateLimitError extends Error {
+	readonly statusCode = 429;
+	readonly telemetryOnly = true;
+
+	constructor(
+		message: string,
+		readonly retryAfterMs: number | null = null,
+		readonly providerId?: ProviderId,
+	) {
+		super(message);
+		this.name = 'ProviderRateLimitError';
+	}
 }
 
 export interface DetectionResult {
